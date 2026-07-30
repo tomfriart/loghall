@@ -111,8 +111,17 @@
     </div>
     <div style="padding:8px 16px 4px;background:var(--panel);border-bottom:1px solid var(--border);flex-shrink:0">
       <canvas id="h-density" height="48" style="width:100%;height:48px;cursor:crosshair;display:block"></canvas>
-      <div style="display:flex;justify-content:space-between;font-family:var(--mono);font-size:10px;color:var(--muted)">
-        <span id="h-t0"></span><span style="opacity:.7">click the chart to jump · newest first, scroll down for older</span><span id="h-t1"></span>
+      <div style="display:flex;justify-content:space-between;align-items:center;font-family:var(--mono);font-size:10px;color:var(--muted);margin-top:2px">
+        <span id="h-t0"></span>
+        <div style="display:flex;gap:6px;align-items:center">
+          <button class="btn" data-hjump="300" title="Jump to 5 min ago" style="padding:2px 6px;font-size:10px">5m</button>
+          <button class="btn" data-hjump="900" title="Jump to 15 min ago" style="padding:2px 6px;font-size:10px">15m</button>
+          <button class="btn" data-hjump="3600" title="Jump to 1h ago" style="padding:2px 6px;font-size:10px">1h</button>
+          <button class="btn" data-hjump="21600" title="Jump to 6h ago" style="padding:2px 6px;font-size:10px">6h</button>
+          <button class="btn" data-hjump="86400" title="Jump to 24h ago" style="padding:2px 6px;font-size:10px">24h</button>
+          <button class="btn" data-hjump="0" title="Jump to now" style="padding:2px 6px;font-size:10px;color:var(--sev6)">now</button>
+        </div>
+        <span id="h-t1"></span>
       </div>
     </div>
     <div id="h-scroll" style="flex:1;overflow-y:auto;font-family:var(--mono);font-size:12.5px">

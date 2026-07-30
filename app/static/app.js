@@ -559,9 +559,24 @@ function histWindow() {
 
 function histParams(extra) {
   const p = filterParams();
-  const w = histWindow();
-  p.set("since", w.since.toFixed(0));
-  p.set("until", (state.hist.jumpUntil ?? w.until).toFixed(0));
+  const h = state.hist;
+  const rangeSecs = +h.range || 900;
+  const now = Date.now() / 1000;
+  let since, until;
+  if (h.range === "custom") {
+    since = $("h-since").value ? new Date($("h-since").value).getTime() / 1000 : now - 3600;
+    until = $("h-until").value ? new Date($("h-until").value).getTime() / 1000 : now;
+    if (until < since) [since, until] = [until, since];
+  } else if (h.jumpUntil != null) {
+    // anchor the window around jumpUntil
+    until = Math.min(h.jumpUntil, now);
+    since = until - rangeSecs;
+  } else {
+    since = now - rangeSecs;
+    until = now;
+  }
+  p.set("since", since.toFixed(0));
+  p.set("until", until.toFixed(0));
   for (const [k, v] of Object.entries(extra || {})) p.set(k, v);
   return p;
 }
@@ -605,9 +620,12 @@ async function loadHist(reset) {
 
 function updateHistCount() {
   const h = state.hist;
-  $("h-count").textContent = h.total
-    ? `${h.loaded.toLocaleString()} of ${h.total.toLocaleString()} shown`
-    : h.loaded ? `${h.loaded.toLocaleString()} shown` : "";
+  // loadDensity sets a richer display; only overwrite with a simpler one if density hasn't loaded
+  if (!densityData) {
+    $("h-count").textContent = h.total
+      ? `${h.loaded.toLocaleString()} of ${h.total.toLocaleString()} shown`
+      : h.loaded ? `${h.loaded.toLocaleString()} shown` : "";
+  }
 }
 
 let densityData = null;
@@ -623,9 +641,19 @@ async function loadDensity() {
   drawDensity();
   $("h-t0").textContent = fmtT(densityData.since);
   $("h-t1").textContent = fmtT(densityData.until);
+  // show range duration
+  const dur = densityData.until - densityData.since;
+  const durStr = dur >= 86400 ? (dur / 86400).toFixed(1) + " days"
+    : dur >= 3600 ? (dur / 3600).toFixed(1) + " hours"
+    : dur >= 60 ? (dur / 60).toFixed(0) + " min"
+    : dur.toFixed(0) + " sec";
+  const total = densityData.total || 0;
+  $("h-count").textContent = total
+    ? `${total.toLocaleString()} messages in ${durStr} (${densityData.buckets.length} buckets)`
+    : `no messages in ${durStr}`;
 }
 
-function drawDensity() {
+function drawDensity(hoverX) {
   const cv = $("h-density");
   if (!densityData || !cv.clientWidth) return;
   cv.width = cv.clientWidth * devicePixelRatio;
@@ -648,13 +676,35 @@ function drawDensity() {
       y -= hh;
     }
   });
-  // marker for the current jump position
+  // marker for the current jump position (centered on the bucket)
   if (state.hist.jumpUntil != null) {
-    const x = (state.hist.jumpUntil - densityData.since) /
-              (densityData.until - densityData.since) * W;
+    const bucketStart = state.hist.jumpUntil - densityData.width;
+    const x = (bucketStart - densityData.since) /
+              (densityData.until - densityData.since) * W + bw / 2;
     ctx.strokeStyle = css("--accent");
-    ctx.lineWidth = 1.5;
+    ctx.lineWidth = 2;
     ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
+    // small diamond at top
+    ctx.fillStyle = css("--accent");
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x - 4, 6); ctx.lineTo(x, 12); ctx.lineTo(x + 4, 6); ctx.closePath(); ctx.fill();
+  }
+  // hover cursor
+  if (hoverX != null) {
+    ctx.strokeStyle = "rgba(255,255,255,0.35)";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(hoverX, 0); ctx.lineTo(hoverX, H); ctx.stroke();
+    ctx.setLineDash([]);
+    // highlight bucket under cursor
+    const bi = Math.floor(hoverX / bw);
+    if (bi >= 0 && bi < bs.length) {
+      const b = bs[bi];
+      const total = b.err + b.warn + b.info;
+      if (total > 0) {
+        ctx.fillStyle = "rgba(255,255,255,0.06)";
+        ctx.fillRect(bi * bw, 0, bw, H);
+      }
+    }
   }
 }
 
@@ -671,6 +721,118 @@ $("h-density").addEventListener("click", e => {
   $("h-scroll").scrollTop = 0;
   loadHist(false);
   updateHistCount();
+});
+
+// hover tooltip for density chart
+let hoverTooltip = null;
+function initHoverTooltip() {
+  hoverTooltip = document.createElement("div");
+  hoverTooltip.style.cssText = "position:fixed;pointer-events:none;z-index:60;background:var(--panel);border:1px solid var(--border);border-radius:4px;padding:6px 10px;font-family:var(--mono);font-size:11px;color:var(--text);display:none;white-space:nowrap;box-shadow:0 4px 12px rgba(0,0,0,0.4)";
+  document.body.appendChild(hoverTooltip);
+}
+initHoverTooltip();
+
+function histBucketAt(frac) {
+  if (!densityData) return null;
+  const bs = densityData.buckets;
+  const bi = Math.floor(frac * bs.length);
+  if (bi < 0 || bi >= bs.length) return null;
+  const b = bs[bi];
+  const t0 = densityData.since + bi * densityData.width;
+  const t1 = t0 + densityData.width;
+  return { bucket: b, t0, t1, index: bi };
+}
+
+let lastHoverX = null;
+$("h-density").addEventListener("mousemove", e => {
+  if (!densityData) return;
+  const rect = e.currentTarget.getBoundingClientRect();
+  const frac = (e.clientX - rect.left) / rect.width;
+  const px = frac * rect.width;
+  const info = histBucketAt(frac);
+  if (!info) { hoverTooltip.style.display = "none"; lastHoverX = null; drawDensity(); return; }
+  const b = info.bucket;
+  const total = b.err + b.warn + b.info;
+  const parts = [];
+  if (b.err) parts.push(`<span style="color:var(--sev1)">${b.err.toLocaleString()} err</span>`);
+  if (b.warn) parts.push(`<span style="color:var(--sev4)">${b.warn.toLocaleString()} warn</span>`);
+  if (b.info) parts.push(`<span style="color:var(--sev6)">${b.info.toLocaleString()} info</span>`);
+  hoverTooltip.innerHTML = `<div style="margin-bottom:2px;color:var(--accent)">${fmtT(info.t0)} — ${fmtT(info.t1)}</div>
+    <div>${total.toLocaleString()} messages ${parts.length ? "· " + parts.join(" · ") : ""}</div>`;
+  const tx = e.clientX + 14;
+  const ty = e.clientY - 50;
+  hoverTooltip.style.left = Math.min(tx, window.innerWidth - 260) + "px";
+  hoverTooltip.style.top = Math.max(4, ty) + "px";
+  hoverTooltip.style.display = "block";
+  lastHoverX = px;
+  drawDensity(px);
+});
+
+$("h-density").addEventListener("mouseleave", () => {
+  if (hoverTooltip) hoverTooltip.style.display = "none";
+  lastHoverX = null;
+  drawDensity();
+});
+
+// quick-jump buttons
+$("view-history").addEventListener("click", e => {
+  const jump = e.target.dataset?.hjump;
+  if (jump == null) return;
+  const secs = +jump;
+  const now = Date.now() / 1000;
+  const w = histWindow();
+  state.hist.jumpUntil = secs === 0 ? now : now - secs;
+  if (state.hist.jumpUntil < w.since) state.hist.range = "86400";
+  drawDensity();
+  state.hist.oldestId = null; state.hist.done = false; state.hist.loaded = 0;
+  $("h-body").innerHTML = ""; $("h-end").hidden = true; $("h-empty").hidden = true;
+  $("h-scroll").scrollTop = 0;
+  loadHist(false);
+  updateHistCount();
+});
+
+// keyboard navigation when history view is active
+document.addEventListener("keydown", e => {
+  if (currentView !== "history") return;
+  if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.target.tagName === "TEXTAREA") return;
+  const step = e.shiftKey ? 10 : 1; // shift = 10 buckets, normal = 1
+  if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+    e.preventDefault();
+    if (!densityData) return;
+    const dir = e.key === "ArrowLeft" ? -1 : 1;
+    const now = Date.now() / 1000;
+    if (state.hist.jumpUntil == null) state.hist.jumpUntil = now;
+    state.hist.jumpUntil += dir * step * densityData.width;
+    const w = histWindow();
+    if (state.hist.jumpUntil > w.until + densityData.width * 5) state.hist.jumpUntil = w.until;
+    if (state.hist.jumpUntil < w.since) state.hist.jumpUntil = w.since;
+    drawDensity(lastHoverX);
+    state.hist.oldestId = null; state.hist.done = false; state.hist.loaded = 0;
+    $("h-body").innerHTML = ""; $("h-end").hidden = true; $("h-empty").hidden = true;
+    $("h-scroll").scrollTop = 0;
+    loadHist(false);
+    updateHistCount();
+  }
+  if (e.key === "Home") {
+    e.preventDefault();
+    state.hist.jumpUntil = null;
+    drawDensity();
+    state.hist.oldestId = null; state.hist.done = false; state.hist.loaded = 0;
+    $("h-body").innerHTML = ""; $("h-end").hidden = true; $("h-empty").hidden = true;
+    $("h-scroll").scrollTop = 0;
+    loadHist(false);
+    updateHistCount();
+  }
+  if (e.key === "End") {
+    e.preventDefault();
+    state.hist.jumpUntil = Date.now() / 1000;
+    drawDensity();
+    state.hist.oldestId = null; state.hist.done = false; state.hist.loaded = 0;
+    $("h-body").innerHTML = ""; $("h-end").hidden = true; $("h-empty").hidden = true;
+    $("h-scroll").scrollTop = 0;
+    loadHist(false);
+    updateHistCount();
+  }
 });
 
 $("h-scroll").addEventListener("scroll", () => {
@@ -840,7 +1002,11 @@ setInterval(tickPulse, 1000);
 setInterval(loadStats, 15000);
 setInterval(() => { $("clock").textContent = new Date().toLocaleTimeString([], { hour12: false }); }, 1000);
 
-window.addEventListener("resize", drawDensity);
+let resizeTimer = null;
+window.addEventListener("resize", () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => drawDensity(lastHoverX), 100);
+});
 window.addEventListener("hashchange", () => {
   const v = hashToState();
   if (v !== currentView) switchView(v);   // switchView loads history itself
