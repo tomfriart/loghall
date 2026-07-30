@@ -397,6 +397,7 @@ async function loadHosts() {
     return `<tr class="click" data-host="${esc(h.host)}">
       <td class="t-host">${esc(h.host)}</td>
       <td>${h.c.toLocaleString()}</td>
+      <td>${h.avg_per_min.toLocaleString()} /min</td>
       <td><span class="sev-tag" style="background:var(${s.c})">${s.n}</span></td>
       <td class="t-time">${ago(h.last_seen)}</td>
       <td><button class="btn danger" data-del-host="${esc(h.host)}">Delete…</button></td></tr>`;

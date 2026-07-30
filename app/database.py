@@ -893,9 +893,13 @@ class Database:
                 "queue_depth": self.queue.qsize(), "fts": self.fts}
 
     def hosts(self, cur):
-        cur.execute(
-            "SELECT host, n c, last_seen, worst "
-            "FROM agg_host ORDER BY last_seen DESC LIMIT 200")
+        cur.execute("""
+            SELECT h.host, h.n c, h.last_seen, h.worst,
+                   COALESCE(SUM(a.n) / NULLIF(COUNT(DISTINCT a.bucket), 0), 0)::int avg_per_min
+            FROM agg_host h
+            LEFT JOIN agg_minute a ON a.host = h.host
+            GROUP BY h.host, h.n, h.last_seen, h.worst
+            ORDER BY h.last_seen DESC LIMIT 200""")
         return [dict(r) for r in cur.fetchall()]
 
     def distinct_apps(self, cur):
