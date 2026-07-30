@@ -1,0 +1,8 @@
+FROM golang:1.23-bookworm AS build
+WORKDIR /src
+COPY go/drain_test/ ./
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /drain .
+
+FROM scratch
+COPY --from=build /drain /drain
+ENTRYPOINT ["/drain"]

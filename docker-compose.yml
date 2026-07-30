@@ -61,5 +61,41 @@ services:
       RETENTION_DAYS: "30"
       MAX_ROWS: "0"
 
+  loghall-go:
+    build:
+      context: .
+      dockerfile: Dockerfile.go
+    container_name: loghall-go
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "5514:5514/udp"
+      - "5514:5514/tcp"
+      - "8080:8080"
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: loghall
+      DB_USER: loghall
+      DB_PASSWORD: loghall
+      RETENTION_DAYS: "30"
+      SYSLOG_UDP_PORT: "5514"
+      SYSLOG_TCP_PORT: "5514"
+      HTTP_PORT: "8080"
+      STATIC_DIR: "/static"
+    volumes:
+      - ./app/static:/static:ro
+
+  drain:
+    build:
+      context: .
+      dockerfile: Dockerfile.drain
+    container_name: loghall-drain
+    depends_on:
+      - loghall-go
+    network_mode: host
+
 volumes:
   loghall-pgdata:
