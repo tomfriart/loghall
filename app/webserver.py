@@ -9,7 +9,7 @@ import os
 import queue
 import threading
 import time
-import sqlite3
+import psycopg2.extras
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -40,10 +40,9 @@ class Broadcaster:
             try:
                 q.put_nowait((kind, data))
             except queue.Full:
-                pass  # slow client: skip, heartbeats keep it alive
+                pass
 
     def publish_batch(self, kind, items):
-        """Publish a list of items under one lock acquisition."""
         if not items:
             return
         with self._lock:
@@ -65,10 +64,8 @@ def make_handler(db, broadcaster, auth_user, auth_password, version):
         protocol_version = "HTTP/1.1"
         server_version = "loghall"
 
-        # ---------- plumbing ----------
-
         def log_message(self, fmt, *args):
-            pass  # keep container logs quiet
+            pass
 
         def _check_auth(self):
             if not auth_required:
@@ -103,8 +100,6 @@ def make_handler(db, broadcaster, auth_user, auth_password, version):
         def _qs(self):
             return {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
 
-        # ---------- routes ----------
-
         def do_GET(self):
             if not self._check_auth():
                 return
@@ -119,40 +114,37 @@ def make_handler(db, broadcaster, auth_user, auth_password, version):
                 if path == "/api/logs":
                     return self._api_logs()
                 if path == "/api/stats":
-                    return self._with_conn(lambda c: self._json(db.stats(c)))
+                    return self._with_cursor(lambda c: self._json(db.stats(c)))
                 if path == "/api/hosts":
-                    return self._with_conn(lambda c: self._json(db.hosts(c)))
+                    return self._with_cursor(lambda c: self._json(db.hosts(c)))
                 if path == "/api/apps":
-                    return self._with_conn(lambda c: self._json(db.distinct_apps(c)))
+                    return self._with_cursor(lambda c: self._json(db.distinct_apps(c)))
                 if path == "/api/export":
                     return self._api_export()
                 if path == "/api/histogram":
                     return self._api_histogram()
                 if path == "/api/pulse":
-                    return self._with_conn(lambda c: self._json(db.pulse(c)))
+                    return self._with_cursor(lambda c: self._json(db.pulse(c)))
                 if path == "/api/stream":
                     return self._api_stream()
                 if path == "/api/settings":
-                    return self._with_conn(self._settings_get)
+                    return self._with_cursor(self._settings_get)
                 if path == "/api/retention/hosts":
-                    return self._with_conn(lambda c: self._json(db.host_retention(c)))
+                    return self._with_cursor(lambda c: self._json(db.host_retention(c)))
                 if path == "/api/retention/severities":
-                    return self._with_conn(lambda c: self._json(db.severity_retention(c)))
+                    return self._with_cursor(lambda c: self._json(db.severity_retention(c)))
                 if path == "/api/views":
-                    return self._with_conn(lambda c: self._json(db.saved_views(c)))
+                    return self._with_cursor(lambda c: self._json(db.saved_views(c)))
                 if path == "/api/events":
-                    return self._with_conn(lambda c: self._json(db.service_events(c)))
+                    return self._with_cursor(lambda c: self._json(db.service_events(c)))
                 if path == "/api/rules":
-                    return self._with_conn(lambda c: self._json(
-                        [dict(r) for r in c.execute("SELECT * FROM rules ORDER BY id DESC")]))
+                    return self._with_cursor(lambda c: (c.execute("SELECT * FROM rules ORDER BY id DESC"), self._json([dict(r) for r in c.fetchall()]))[-1])
                 if path == "/api/alerts":
-                    return self._with_conn(lambda c: self._json(
-                        [dict(r) for r in c.execute(
-                            "SELECT * FROM alerts ORDER BY id DESC LIMIT 200")]))
+                    return self._with_cursor(lambda c: (c.execute("SELECT * FROM alerts ORDER BY id DESC LIMIT 200"), self._json([dict(r) for r in c.fetchall()]))[-1])
                 self._json({"error": "not found"}, 404)
             except (BrokenPipeError, ConnectionResetError):
                 pass
-            except Exception as ex:  # noqa: BLE001 - last-resort API error report
+            except Exception as ex:
                 try:
                     self._json({"error": str(ex)}, 500)
                 except OSError:
@@ -167,15 +159,12 @@ def make_handler(db, broadcaster, auth_user, auth_password, version):
                 if path == "/api/rules":
                     return self._rule_create(body)
                 if path == "/api/alerts/ack":
-                    return self._with_conn(self._ack_alerts)
+                    return self._with_cursor(self._ack_alerts)
                 if path == "/api/settings":
                     def op(c):
                         db.set_settings(c, body)
-                        db.reload_runtime(c)
-                        if "retention_days" in body:
-                            db.purge()
                         self._settings_get(c)
-                    return self._with_conn(op)
+                    return self._with_cursor(op)
                 if path == "/api/retention/hosts":
                     host = str(body.get("host", "")).strip()
                     days = body.get("days")
@@ -183,17 +172,15 @@ def make_handler(db, broadcaster, auth_user, auth_password, version):
                         return self._json({"error": "host and days are required"}, 400)
                     def op2(c):
                         db.set_host_retention(c, host, days)
-                        db.purge()
                         self._json({"ok": True})
-                    return self._with_conn(op2)
+                    return self._with_cursor(op2)
                 if path == "/api/retention/severities":
                     if body.get("severity") is None or body.get("days") is None:
                         return self._json({"error": "severity and days are required"}, 400)
                     def op3(c):
                         db.set_severity_retention(c, body["severity"], body["days"])
-                        db.purge()
                         self._json({"ok": True})
-                    return self._with_conn(op3)
+                    return self._with_cursor(op3)
                 if path == "/api/views":
                     name = str(body.get("name", "")).strip()
                     hash_ = str(body.get("hash", "")).strip()
@@ -202,7 +189,7 @@ def make_handler(db, broadcaster, auth_user, auth_password, version):
                     def op4(c):
                         db.add_saved_view(c, name, hash_)
                         self._json(db.saved_views(c))
-                    return self._with_conn(op4)
+                    return self._with_cursor(op4)
                 if path == "/api/logs/delete":
                     host = str(body.get("host", "")).strip()
                     if not host:
@@ -216,9 +203,9 @@ def make_handler(db, broadcaster, auth_user, auth_password, version):
                     db.rebuild_aggregates()
                     return self._json({"ok": True, "note": "rebuild running in background"})
                 if path == "/api/logs/clear":
-                    return self._with_conn(lambda c: (db.clear_logs(c), self._json({"ok": True}))[-1])
+                    return self._with_cursor(lambda c: (db.clear_logs(c), self._json({"ok": True}))[-1])
                 self._json({"error": "not found"}, 404)
-            except Exception as ex:  # noqa: BLE001
+            except Exception as ex:
                 self._json({"error": str(ex)}, 500)
 
         def do_DELETE(self):
@@ -230,40 +217,43 @@ def make_handler(db, broadcaster, auth_user, auth_password, version):
                 def op(c):
                     db.delete_host_retention(c, host)
                     self._json({"ok": True})
-                return self._with_conn(op)
+                return self._with_cursor(op)
             if path == "/api/retention/severities":
                 sev = self._qs().get("severity", "")
                 if sev.isdigit():
                     def opsev(c):
                         db.delete_severity_retention(c, int(sev))
                         self._json({"ok": True})
-                    return self._with_conn(opsev)
+                    return self._with_cursor(opsev)
             if path.startswith("/api/views/"):
                 vid = path.rsplit("/", 1)[-1]
                 if vid.isdigit():
                     def opv(c):
                         db.delete_saved_view(c, int(vid))
                         self._json({"ok": True})
-                    return self._with_conn(opv)
+                    return self._with_cursor(opv)
             if path.startswith("/api/rules/"):
                 rid = path.rsplit("/", 1)[-1]
                 if rid.isdigit():
                     def op(c):
-                        c.execute("DELETE FROM rules WHERE id=?", (int(rid),))
-                        c.commit()
+                        c.execute("DELETE FROM rules WHERE id=%s", (int(rid),))
                         db.invalidate_rules()
                         self._json({"ok": True})
-                    return self._with_conn(op)
+                    return self._with_cursor(op)
             self._json({"error": "not found"}, 404)
 
-        # ---------- helpers ----------
-
-        def _with_conn(self, fn):
-            conn = db._connect()
+        def _with_cursor(self, fn):
+            conn = db._getconn()
             try:
-                return fn(conn)
+                cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+                result = fn(cur)
+                conn.commit()
+                return result
+            except Exception:
+                conn.rollback()
+                raise
             finally:
-                conn.close()
+                db._putconn(conn)
 
         def _static(self, name):
             name = os.path.normpath(name).lstrip("./")
@@ -299,11 +289,9 @@ def make_handler(db, broadcaster, auth_user, auth_password, version):
                 rows = db.query_logs(c, limit=p.get("limit", 100),
                                      before_id=p.get("before_id") or None, **f)
                 self._json({"logs": rows})
-            return self._with_conn(op)
+            return self._with_cursor(op)
 
         def _api_export(self):
-            """Stream ALL rows matching the filters — no row cap. Uses chunked
-            transfer so multi-million-row exports never buffer in memory."""
             p = self._qs()
             fmt = p.get("format", "csv")
             f = self._log_filters()
@@ -354,7 +342,7 @@ def make_handler(db, broadcaster, auth_user, auth_password, version):
                 if fmt == "json":
                     chunk(b"[]" if first else b"\n]\n")
                 self.wfile.write(b"0\r\n\r\n")
-            return self._with_conn(op)
+            return self._with_cursor(op)
 
         def _api_histogram(self):
             import time as _t
@@ -366,7 +354,7 @@ def make_handler(db, broadcaster, auth_user, auth_password, version):
             def op(c):
                 self._json(db.histogram(c, since, until,
                                         buckets=p.get("buckets", 60), **f))
-            return self._with_conn(op)
+            return self._with_cursor(op)
 
         def _api_stream(self):
             q = broadcaster.subscribe()
@@ -406,7 +394,7 @@ def make_handler(db, broadcaster, auth_user, auth_password, version):
                         out.append(f"event: alerts\ndata: {json.dumps(alerts)}\n\n")
                     self.wfile.write("".join(out).encode())
                     self.wfile.flush()
-                    time.sleep(0.1)  # frame pacing: at most ~10 frames/s per client
+                    time.sleep(0.1)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
             finally:
@@ -420,35 +408,34 @@ def make_handler(db, broadcaster, auth_user, auth_password, version):
             def op(c):
                 c.execute(
                     "INSERT INTO rules (name, enabled, pattern, is_regex, max_severity, host, app, created_at)"
-                    " VALUES (?,?,?,?,?,?,?,?)",
+                    " VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
                     (name, 1 if body.get("enabled", True) else 0,
                      str(body.get("pattern", "")), 1 if body.get("is_regex") else 0,
                      int(body.get("max_severity", 7)),
                      str(body.get("host", "")).strip(), str(body.get("app", "")).strip(),
                      time.time()))
-                c.commit()
                 db.invalidate_rules()
                 self._json({"ok": True})
-            return self._with_conn(op)
+            return self._with_cursor(op)
 
         def _settings_get(self, c):
             s = db.storage()
             fwd = db.forwarder.stats() if db.forwarder else {}
             self._json({
                 "retention_days": db.retention_days,
-                "compress_after_days": int(db.get_setting(c, "compress_after_days", 0) or 0),
+                "compress_after_days": int(db._get_setting(c, "compress_after_days", 0) or 0),
                 "db_bytes": s["db_bytes"],
                 "disk": s["disk"],
                 "fts": db.fts,
-                "allow_cidrs": db.get_setting(c, "allow_cidrs", ""),
+                "allow_cidrs": db._get_setting(c, "allow_cidrs", ""),
                 "rejected": db.rejected,
-                "theme": db.get_setting(c, "theme", "dark"),
+                "theme": db._get_setting(c, "theme", "dark"),
                 "forward": {
-                    "enabled": db.get_setting(c, "forward_enabled", "0") == "1",
-                    "host": db.get_setting(c, "forward_host", ""),
-                    "port": int(db.get_setting(c, "forward_port", 514) or 514),
-                    "proto": db.get_setting(c, "forward_proto", "udp"),
-                    "min_severity": int(db.get_setting(c, "forward_min_severity", 7) or 7),
+                    "enabled": db._get_setting(c, "forward_enabled", "0") == "1",
+                    "host": db._get_setting(c, "forward_host", ""),
+                    "port": int(db._get_setting(c, "forward_port", "514") or 514),
+                    "proto": db._get_setting(c, "forward_proto", "udp"),
+                    "min_severity": int(db._get_setting(c, "forward_min_severity", "7") or 7),
                     **fwd,
                 },
                 **db.display_settings(c),
@@ -456,7 +443,6 @@ def make_handler(db, broadcaster, auth_user, auth_password, version):
 
         def _ack_alerts(self, c):
             c.execute("UPDATE alerts SET acked=1 WHERE acked=0")
-            c.commit()
             self._json({"ok": True})
 
     return Handler

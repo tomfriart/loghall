@@ -10,7 +10,7 @@ from .forwarder import Forwarder
 from .listeners import UDPListener, TCPListener
 from .webserver import Broadcaster, start_http
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 
 
 def env_int(name, default):
@@ -20,26 +20,48 @@ def env_int(name, default):
         return default
 
 
+def wait_for_pg(host, port, timeout=30):
+    """Block until PostgreSQL accepts connections."""
+    import socket
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            s = socket.create_connection((host, int(port)), timeout=2)
+            s.close()
+            return True
+        except OSError:
+            time.sleep(0.5)
+    return False
+
+
 def main():
     bind = os.environ.get("BIND_ADDRESS", "0.0.0.0")
     udp_port = env_int("SYSLOG_UDP_PORT", 5514)
     tcp_port = env_int("SYSLOG_TCP_PORT", 5514)
     http_port = env_int("HTTP_PORT", 8080)
-    db_path = os.environ.get("DB_PATH", "/data/syslog.db")
+    db_host = os.environ.get("DB_HOST", "localhost")
+    db_port = env_int("DB_PORT", 5432)
+    db_name = os.environ.get("DB_NAME", "loghall")
+    db_user = os.environ.get("DB_USER", "loghall")
+    db_password = os.environ.get("DB_PASSWORD", "loghall")
     retention_days = env_int("RETENTION_DAYS", 30)
-    fts_enabled = os.environ.get("FTS_ENABLED", "0") == "1"
     ui_user = os.environ.get("UI_USER", "admin")
     ui_password = os.environ.get("UI_PASSWORD", "")
 
-    os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
+    print(f"loghall v{VERSION} — waiting for PostgreSQL...", flush=True)
+    if not wait_for_pg(db_host, db_port):
+        print(f"FATAL: PostgreSQL not reachable at {db_host}:{db_port}", flush=True)
+        sys.exit(1)
 
     broadcaster = Broadcaster()
-    db = Database(db_path, retention_days=retention_days,
-                  broadcast=broadcaster.publish, fts_enabled=fts_enabled)
+    db = Database(db_host, db_port, db_name, db_user, db_password,
+                  retention_days=retention_days, broadcast=broadcaster.publish)
     db.forwarder = Forwarder(on_event=db.log_event)
-    conn = db._connect()
-    db.reload_runtime(conn)   # apply persisted forwarding/allowlist settings
-    conn.close()
+    conn = db._getconn()
+    try:
+        db.reload_runtime(conn)
+    finally:
+        db._putconn(conn)
 
     udp = UDPListener(bind, udp_port, db)
     udp.start()
@@ -52,8 +74,8 @@ def main():
     print(f"  syslog  udp://{bind}:{udp_port}  tcp://{bind}:{tcp_port}", flush=True)
     print(f"  web ui  http://{bind}:{http_port}"
           f"{'  (basic auth enabled)' if ui_password else ''}", flush=True)
-    print(f"  db      {db_path}  retention={retention_days}d"
-          f"  fts={'on' if db.fts else 'off'}", flush=True)
+    print(f"  db      postgres://{db_host}:{db_port}/{db_name}"
+          f"  retention={retention_days}d", flush=True)
 
     stop = []
     signal.signal(signal.SIGTERM, lambda *_: stop.append(1))

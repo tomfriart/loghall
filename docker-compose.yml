@@ -1,20 +1,65 @@
 services:
-  loghall-dev:
-    build: .
-    container_name: loghall-dev
+  postgres:
+    image: postgres:16-alpine
+    container_name: loghall-pg
     restart: unless-stopped
-    ports:
-      - "514:5514/udp"   # syslog over UDP (standard port on the host)
-      - "514:5514/tcp"   # syslog over TCP
-      - "8069:8080"      # web UI
-    volumes:
-      - loghall-dev-data:/data
     environment:
-      RETENTION_DAYS: "30"      # delete logs older than this
-      MAX_ROWS: "0"             # optional row cap; 0 = unlimited (recommended)
-      FTS_ENABLED: "0"          # set to "1" for full-text search (costs ~3x write throughput)
-      # UI_USER: admin          # uncomment both to require login on the web UI
-      # UI_PASSWORD: change-me
+      POSTGRES_DB: loghall
+      POSTGRES_USER: loghall
+      POSTGRES_PASSWORD: loghall
+    volumes:
+      - loghall-pgdata:/var/lib/postgresql/data
+    # Tuned for high-throughput syslog ingestion
+    command:
+      - postgres
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - effective_cache_size=512MB
+      - -c
+      - wal_buffers=64MB
+      - -c
+      - max_wal_size=4GB
+      - -c
+      - checkpoint_completion_target=0.9
+      - -c
+      - synchronous_commit=off
+      - -c
+      - fsync=off
+      - -c
+      - full_page_writes=off
+      - -c
+      - work_mem=16MB
+      - -c
+      - maintenance_work_mem=128MB
+      - -c
+      - max_connections=50
+    shm_size: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U loghall -d loghall"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  loghall:
+    build: .
+    container_name: loghall-app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "514:5514/udp"
+      - "514:5514/tcp"
+      - "8069:8080"
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: loghall
+      DB_USER: loghall
+      DB_PASSWORD: loghall
+      RETENTION_DAYS: "30"
+      MAX_ROWS: "0"
 
 volumes:
-  loghall-dev-data:
+  loghall-pgdata:
