@@ -1,0 +1,20 @@
+services:
+  loghall-dev:
+    build: .
+    container_name: loghall-dev
+    restart: unless-stopped
+    ports:
+      - "514:5514/udp"   # syslog over UDP (standard port on the host)
+      - "514:5514/tcp"   # syslog over TCP
+      - "8069:8080"      # web UI
+    volumes:
+      - loghall-dev-data:/data
+    environment:
+      RETENTION_DAYS: "30"      # delete logs older than this
+      MAX_ROWS: "0"             # optional row cap; 0 = unlimited (recommended)
+      FTS_ENABLED: "0"          # set to "1" for full-text search (costs ~3x write throughput)
+      # UI_USER: admin          # uncomment both to require login on the web UI
+      # UI_PASSWORD: change-me
+
+volumes:
+  loghall-dev-data:
