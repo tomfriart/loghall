@@ -312,8 +312,22 @@ const RENDER_MAX_PER_FLUSH = 250;
 let pending = [];
 let skipped = 0;
 
+/* The live stream holds one HTTP connection for as long as it is open. Over
+   HTTP/1.1 (e.g. behind a reverse proxy without HTTP/2) browsers allow only
+   6 connections per site, shared by ALL tabs — a few open loghall tabs
+   would otherwise leave no room for normal requests, which then queue and
+   the page looks stuck. Hidden tabs therefore release the stream. */
+let es = null;
+function disconnectStream() {
+  if (!es) return;
+  es.close();
+  es = null;
+  $("live-dot").classList.add("off");
+}
+
 function connectStream() {
-  const es = new EventSource("/api/stream");
+  if (es) return;
+  es = new EventSource("/api/stream");
   es.onopen = () => $("live-dot").classList.remove("off");
   es.onerror = () => $("live-dot").classList.add("off"); // EventSource auto-reconnects
   es.addEventListener("logs", ev => {
@@ -391,9 +405,15 @@ function tickPulse(advance = true) {
 
 /* ---------------- dashboard ---------------- */
 
+let statsRetry = null;
 async function loadStats() {
   const r = await apiFetch("/api/stats");
-  if (!r) return;
+  if (!r) {
+    // retry soon rather than leaving the header empty until the 15 s tick
+    clearTimeout(statsRetry);
+    statsRetry = setTimeout(loadStats, 2000);
+    return;
+  }
   const s = await r.json();
   state.lastStats = s;
   $("total").textContent = s.total.toLocaleString();
@@ -1393,14 +1413,24 @@ setInterval(loadStats, 15000);
 setInterval(() => { $("clock").textContent = new Date().toLocaleTimeString([], { hour12: false }); }, 1000);
 
 let wasHidden = false;
+let hiddenTimer = null;
+const STREAM_HIDDEN_GRACE_MS = 30000; // brief tab switches keep the stream
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     wasHidden = true;
+    clearTimeout(hiddenTimer);
+    hiddenTimer = setTimeout(disconnectStream, STREAM_HIDDEN_GRACE_MS);
   } else if (wasHidden) {
     wasHidden = false;
+    clearTimeout(hiddenTimer);
+    const resumed = !es;   // stream was released while hidden
+    connectStream();
     // Tab became visible again — re-seed pulse from the server so the
     // graph and rate counter are accurate even if intervals were frozen.
     seedPulse();
+    loadStats();
+    // the live list missed whatever arrived while the stream was closed
+    if (resumed && currentView === "logs" && !state.paused) loadHistory(false);
   }
 });
 
