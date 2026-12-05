@@ -967,6 +967,11 @@ type Database struct {
 	writeInFlight int64
 	backupRunning atomic.Bool
 
+	// cached stored-row total (see TotalLogs)
+	totalMu  sync.Mutex
+	totalVal int64
+	totalAt  time.Time
+
 	// dataBytes caches the data directory size; walking thousands of part
 	// files on every Settings request was the slowest call in the UI.
 	// Refreshed by sizeLoop; -1 means not computed yet.
@@ -1434,11 +1439,8 @@ func (db *Database) writeBatch(ctx context.Context, entries []logEntry) (ok bool
 		}
 	}
 
-	// async alert evaluation, then the durable total_logs counter
+	// async alert evaluation (the stored-row total is read live, see TotalLogs)
 	db.computeAlerts(entries)
-	if err := db.meta.IncCounter("total_logs", int64(len(entries))); err != nil {
-		log.Printf("total_logs counter: %v", err)
-	}
 
 	return true
 }
@@ -1477,6 +1479,7 @@ func (db *Database) computeAlerts(entries []logEntry) {
 		for _, r := range rules {
 			if ruleMatches(r, e) {
 				out = append(out, alertRow2{
+					LogID:     e.ID, // assigned by writeBatch before alerts run
 					RuleID:    r.ID,
 					RuleName:  r.Name,
 					Host:      e.Host,
@@ -1657,8 +1660,9 @@ func (db *Database) purge() {
 	}
 }
 
-// deleteOlderThan counts matching rows, schedules the delete task and
-// decrements total_logs so the counter tracks rows still stored.
+// deleteOlderThan schedules a delete task for rows matching filter with
+// _time <= cutoff. The stored-row total is read live from storage
+// (TotalLogs), so there is no counter to keep in step here.
 func (db *Database) deleteOlderThan(ctx context.Context, name string, cutoff float64, filter string) {
 	filter = strings.TrimSpace(filter)
 	if filter == "" {
@@ -1669,14 +1673,7 @@ func (db *Database) deleteOlderThan(ctx context.Context, name string, cutoff flo
 		log.Printf("purge filter %s: %v", name, err)
 		return
 	}
-	// count rows the task will delete (filter AND ts <= cutoff) so the legacy
-	// total_logs counter stays in sync; absolute time form is required because
-	// LogsQL `_time:<D` means "age < D" (newest D), not SQL-style "older than D".
-	if n := db.countQuery(ctx, filter+" _time:<="+lqlTime(float64(cutoff))); n > 0 {
-		if err := db.meta.IncCounter("total_logs", -n); err != nil {
-			log.Printf("total_logs counter: %v", err)
-		}
-	}
+	defer db.invalidateTotal()
 	taskID := "purge-" + regexp.MustCompile(`[^a-zA-Z0-9_-]+`).ReplaceAllString(name, "-") +
 		"-" + strconv.FormatInt(time.Now().UnixNano(), 10)
 	if err := db.storage.DeleteRunTask(ctx, taskID, int64(cutoff*1e9),
@@ -1910,8 +1907,49 @@ func (db *Database) runQuery(ctx context.Context, qStr string, fn func(*logstora
 	})
 }
 
-// countQuery returns the number of rows matching the filter expression.
+// totalTTL bounds how stale the header/dashboard "stored messages" total may
+// be. Counting is cheap for logstorage (block headers carry row counts), and
+// the cache keeps many open tabs from issuing one count each.
+const totalTTL = 5 * time.Second
+
+// TotalLogs returns the number of stored rows, read from storage itself.
+// It replaced a hand-maintained counter that drifted from the real row count
+// (asynchronous delete tasks, crashes between write and increment). Calls
+// are single-flight; on a query error the last good value is returned.
+func (db *Database) TotalLogs(ctx context.Context) int64 {
+	db.totalMu.Lock()
+	defer db.totalMu.Unlock()
+	if !db.totalAt.IsZero() && time.Since(db.totalAt) < totalTTL {
+		return db.totalVal
+	}
+	n, err := db.countQueryErr(ctx, "*")
+	if err != nil {
+		log.Printf("total count: %v", err)
+		return db.totalVal
+	}
+	db.totalVal, db.totalAt = n, time.Now()
+	return n
+}
+
+// invalidateTotal forces the next TotalLogs call to recount (after deletes).
+func (db *Database) invalidateTotal() {
+	db.totalMu.Lock()
+	db.totalAt = time.Time{}
+	db.totalMu.Unlock()
+}
+
+// countQuery returns the number of rows matching the filter expression,
+// logging (and returning the partial count) on error.
 func (db *Database) countQuery(ctx context.Context, filter string) int64 {
+	n, err := db.countQueryErr(ctx, filter)
+	if err != nil {
+		log.Printf("count query: %v", err)
+	}
+	return n
+}
+
+// countQueryErr returns the number of rows matching the filter expression.
+func (db *Database) countQueryErr(ctx context.Context, filter string) (int64, error) {
 	var n int64
 	var mu sync.Mutex
 	err := db.runQuery(ctx, filter+" | stats count()", func(blk *logstorage.DataBlock) {
@@ -1931,10 +1969,7 @@ func (db *Database) countQuery(ctx context.Context, filter string) int64 {
 		n += c
 		mu.Unlock()
 	})
-	if err != nil {
-		log.Printf("count query: %v", err)
-	}
-	return n
+	return n, err
 }
 
 // ── compression ──
@@ -1997,17 +2032,22 @@ func runUDP(ctx context.Context, addr string, db *Database) {
 	}
 	log.Printf("UDP listening on %s", addr)
 
+	// On shutdown keep reading briefly instead of closing at once: datagrams
+	// already in the kernel receive buffer are accepted rather than lost.
+	go func() {
+		<-ctx.Done()
+		_ = conn.SetReadDeadline(time.Now().Add(intakeDrainGrace))
+	}()
+
 	buf := make([]byte, 65535)
 	for {
 		n, raddr, err := conn.ReadFromUDP(buf)
 		if err != nil {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-				log.Printf("udp read: %v", err)
-				continue
+			if ctx.Err() != nil {
+				return // grace period over: intake closed
 			}
+			log.Printf("udp read: %v", err)
+			continue
 		}
 		srcIP := ""
 		if raddr != nil {
@@ -2025,6 +2065,65 @@ func runUDP(ctx context.Context, addr string, db *Database) {
 
 // ── TCP listener ──
 
+// intakeDrainGrace is how long listeners keep reading after shutdown starts,
+// so data already received by the kernel is ingested before writers drain.
+const intakeDrainGrace = 250 * time.Millisecond
+
+// tcpIdleTimeout closes TCP sessions that send nothing for this long.
+const tcpIdleTimeout = 10 * time.Minute
+
+// tcpConns tracks open TCP sessions so shutdown can bound their reads.
+// Deadlines are only set under mu, so a session can never extend its idle
+// deadline after shutdown has shortened it.
+type tcpConns struct {
+	mu      sync.Mutex
+	closing bool
+	set     map[net.Conn]struct{}
+}
+
+// add registers conn; false if shutdown already started.
+func (t *tcpConns) add(c net.Conn) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closing {
+		return false
+	}
+	t.set[c] = struct{}{}
+	return true
+}
+
+func (t *tcpConns) remove(c net.Conn) {
+	t.mu.Lock()
+	delete(t.set, c)
+	t.mu.Unlock()
+}
+
+// extend pushes c's read deadline out by the idle timeout, unless shutting down.
+func (t *tcpConns) extend(c net.Conn) {
+	if t == nil { // untracked session (tests)
+		_ = c.SetReadDeadline(time.Now().Add(tcpIdleTimeout))
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.closing {
+		_ = c.SetReadDeadline(time.Now().Add(tcpIdleTimeout))
+	}
+}
+
+// close starts shutdown: every session gets a short final read window.
+func (t *tcpConns) close() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.closing = true
+	for c := range t.set {
+		_ = c.SetReadDeadline(time.Now().Add(intakeDrainGrace))
+	}
+}
+
+// runTCP serves syslog over TCP until ctx is cancelled, then stops
+// accepting, lets open sessions ingest what they already received, and
+// returns only after every session handler has finished.
 func runTCP(ctx context.Context, addr string, db *Database) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -2033,27 +2132,38 @@ func runTCP(ctx context.Context, addr string, db *Database) {
 	defer ln.Close()
 	log.Printf("TCP listening on %s", addr)
 
+	conns := &tcpConns{set: map[net.Conn]struct{}{}}
+	var wg sync.WaitGroup
 	go func() {
 		<-ctx.Done()
 		ln.Close()
+		conns.close()
 	}()
 
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-				log.Printf("tcp accept: %v", err)
-				continue
+			if ctx.Err() != nil {
+				break
 			}
+			log.Printf("tcp accept: %v", err)
+			continue
 		}
-		go handleTCP(conn, db)
+		if !conns.add(conn) {
+			conn.Close()
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer conns.remove(conn)
+			handleTCP(conn, db, conns)
+		}()
 	}
+	wg.Wait()
 }
 
-func handleTCP(conn net.Conn, db *Database) {
+func handleTCP(conn net.Conn, db *Database, conns *tcpConns) {
 	defer conn.Close()
 	srcIP := ""
 	if addr, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
@@ -2063,7 +2173,7 @@ func handleTCP(conn net.Conn, db *Database) {
 		return
 	}
 
-	conn.SetReadDeadline(time.Now().Add(10 * time.Minute))
+	conns.extend(conn)
 	var buf []byte
 	tmp := make([]byte, 8192)
 	const MAX_BUF = MAX_MSG * 2
@@ -2094,7 +2204,7 @@ func handleTCP(conn net.Conn, db *Database) {
 			}
 			return
 		}
-		conn.SetReadDeadline(time.Now().Add(10 * time.Minute))
+		conns.extend(conn)
 		buf = append(buf, tmp[:n]...)
 		// Cap buffer to prevent OOM from slow-loris or broken clients
 		if len(buf) > MAX_BUF {
@@ -2364,6 +2474,11 @@ type APIServer struct {
 	uiUser      string
 	uiPass      string
 	staticDir   string
+
+	// closing is closed when HTTP shutdown begins; long-lived SSE streams
+	// watch it, since Shutdown does not cancel in-flight request contexts.
+	// nil (tests) never fires.
+	closing chan struct{}
 }
 
 func (s *APIServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -2862,7 +2977,7 @@ func (s *APIServer) handleStats(w http.ResponseWriter, r *http.Request) {
 	minuteNow := math.Floor(now/60) * 60
 	var mu sync.Mutex
 
-	total := s.db.meta.GetCounter("total_logs")
+	total := s.db.TotalLogs(ctx)
 
 	// legacy `bucket > now-86400` on minute buckets ⇔ rows at or after
 	// floor(now/60)*60 - 86340; the hour window ⇔ floor(now/60)*60 - 3540.
@@ -3397,6 +3512,10 @@ func (s *APIServer) handleStream(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		case <-r.Context().Done():
 			return
+		case <-s.closing:
+			// server shutting down: end the stream so http.Server.Shutdown
+			// does not wait out its timeout (browsers reconnect on their own)
+			return
 		}
 	}
 }
@@ -3860,9 +3979,7 @@ func (s *APIServer) handleClearLogs(w http.ResponseWriter, r *http.Request) {
 	if err := db.meta.AlertsClear(); err != nil {
 		log.Printf("clear alerts: %v", err)
 	}
-	if err := db.meta.SetCounter("total_logs", 0); err != nil {
-		log.Printf("clear counter: %v", err)
-	}
+	db.invalidateTotal()
 	s.jsonResp(w, map[string]interface{}{"ok": true})
 }
 
@@ -3912,12 +4029,8 @@ func (s *APIServer) handleDeleteHostLogs(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	waitDeleteTask(ctx, s.db, taskID)
+	s.db.invalidateTotal()
 
-	if nDel > 0 {
-		if err := s.db.meta.IncCounter("total_logs", -int64(nDel)); err != nil {
-			log.Printf("total_logs counter: %v", err)
-		}
-	}
 	s.jsonResp(w, map[string]interface{}{"ok": true, "deleted": nDel})
 }
 
@@ -3926,12 +4039,10 @@ func (s *APIServer) handleRebuildStats(w http.ResponseWriter, r *http.Request) {
 	db.bgWG.Add(1)
 	go func() {
 		defer db.bgWG.Done()
-		ctx := context.Background()
-		total := db.countQuery(ctx, `*`)
-		if err := db.meta.SetCounter("total_logs", total); err != nil {
-			log.Printf("agg-rebuild: %v", err)
-			return
-		}
+		// totals are read live from storage now; a rebuild just forces a
+		// fresh count (kept for API/UI compatibility)
+		db.invalidateTotal()
+		total := db.TotalLogs(context.Background())
 		log.Printf("agg-rebuild: completed, total logs: %d", total)
 	}()
 	s.jsonResp(w, map[string]interface{}{"ok": true, "note": "rebuild running in background"})
@@ -4126,7 +4237,42 @@ func fileNameSanitize(s string) string {
 
 // ── main ──
 
+// waitTimeout runs wait and reports whether it returned within d.
+func waitTimeout(wait func(), d time.Duration) bool {
+	done := make(chan struct{})
+	go func() { wait(); close(done) }()
+	select {
+	case <-done:
+		return true
+	case <-time.After(d):
+		return false
+	}
+}
+
+// waitUntil polls cond every 20ms and reports whether it held within d.
+func waitUntil(cond func() bool, d time.Duration) bool {
+	deadline := time.Now().Add(d)
+	for !cond() {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return true
+}
+
+// defaultCacheMemory caps logstorage caches. The library otherwise sizes
+// them to 60% of *host* RAM (not the container's), e.g. 40 GB on a 64 GB
+// NAS shared with other services. Override with CACHE_MEMORY (e.g. "1GiB")
+// or the -memory.allowedBytes / -memory.allowedPercent flags.
+const defaultCacheMemory = "512MiB"
+
 func main() {
+	// Cache cap: set the library's flag default before parsing, so an
+	// explicit command-line flag still wins.
+	if err := flag.Set("memory.allowedBytes", envStr("CACHE_MEMORY", defaultCacheMemory)); err != nil {
+		log.Printf("CACHE_MEMORY: %v (using library default)", err)
+	}
 	// VictoriaMetrics libs (logstorage caches/sorting) call memory.Allowed(),
 	// which panics unless flags were parsed first. go test parses flags
 	// implicitly, so this only shows up in the real binary.
@@ -4164,11 +4310,14 @@ func main() {
 		)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	// Separate lifetimes: intake (listeners) stops first, writers last.
+	listenCtx, stopListeners := context.WithCancel(context.Background())
+	defer stopListeners()
+	writerCtx, stopWriters := context.WithCancel(context.Background())
+	defer stopWriters()
 
 	// start writer workers (needs context for graceful shutdown)
-	db.writerLoop(ctx)
+	db.writerLoop(writerCtx)
 
 	_ = db.meta.EventsAdd(eventRow{
 		ts: float64(time.Now().UnixNano()) / 1e9, source: "server", level: "info",
@@ -4176,8 +4325,16 @@ func main() {
 	})
 
 	// start listeners
-	go runUDP(ctx, fmt.Sprintf("%s:%d", cfg.Bind, cfg.UDPPort), db)
-	go runTCP(ctx, fmt.Sprintf("%s:%d", cfg.Bind, cfg.TCPPort), db)
+	var listenWG sync.WaitGroup
+	listenWG.Add(2)
+	go func() {
+		defer listenWG.Done()
+		runUDP(listenCtx, fmt.Sprintf("%s:%d", cfg.Bind, cfg.UDPPort), db)
+	}()
+	go func() {
+		defer listenWG.Done()
+		runTCP(listenCtx, fmt.Sprintf("%s:%d", cfg.Bind, cfg.TCPPort), db)
+	}()
 
 	// HTTP server
 	staticDir := os.Getenv("STATIC_DIR")
@@ -4192,6 +4349,7 @@ func main() {
 		uiUser:      cfg.UIUser,
 		uiPass:      cfg.UIPassword,
 		staticDir:   staticDir,
+		closing:     make(chan struct{}),
 	}
 
 	httpAddr := fmt.Sprintf("%s:%d", cfg.Bind, cfg.HTTPPort)
@@ -4203,6 +4361,7 @@ func main() {
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
+	httpServer.RegisterOnShutdown(func() { close(api.closing) })
 	go func() {
 		log.Printf("HTTP listening on %s", httpAddr)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -4226,45 +4385,45 @@ func main() {
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
 	<-sigCh
 	fmt.Println("shutting down...")
-	cancel()
-	// Graceful drain: wait for queues to be processed with a timeout
-	log.Printf("draining queues... (queue=%d, alerts=%d, events=%d, fwd=%d)",
-		len(db.queue), len(db.alertChan), len(db.eventQueue), len(db.forwarder.queue))
-	drainDone := make(chan struct{})
-	go func() {
-		// Give workers time to process remaining entries. All four queues
-		// must reach zero — the forwarder queue included, otherwise enabled
-		// relaying loses its tail on every restart.
-		deadline := time.After(25 * time.Second)
-		ticker := time.NewTicker(500 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-deadline:
-				log.Printf("drain timeout: queue=%d, alerts=%d, events=%d, fwd=%d",
-					len(db.queue), len(db.alertChan), len(db.eventQueue), len(db.forwarder.queue))
-				close(drainDone)
-				return
-			case <-ticker.C:
-				if len(db.queue) == 0 && len(db.alertChan) == 0 &&
-					len(db.eventQueue) == 0 && len(db.forwarder.queue) == 0 {
-					log.Printf("drain complete: all queues empty")
-					close(drainDone)
-					return
-				}
-			}
-		}
-	}()
-	select {
-	case <-drainDone:
-	case <-time.After(30 * time.Second):
-		log.Printf("drain timeout exceeded, forcing shutdown")
+	t0 := time.Now()
+
+	// 1. Close intake first. Listeners read for intakeDrainGrace more so
+	// data the kernel already received is accepted, then return. Only after
+	// that can "queue empty" mean "everything accepted is persisted" —
+	// draining while listeners still accept lost the tail on every restart.
+	stopListeners()
+	if !waitTimeout(listenWG.Wait, 5*time.Second) {
+		log.Printf("shutdown: listeners did not stop within 5s")
 	}
-	// Bounded HTTP shutdown: a stuck connection (or a future bug) must not
-	// burn the whole docker stop grace period — after 10s remaining
-	// connections are force-closed so db.Close() always runs.
+
+	// 2. Let the writers empty the queue while they are still running.
+	if !waitUntil(func() bool {
+		return len(db.queue) == 0 && atomic.LoadInt64(&db.writeInFlight) == 0
+	}, 25*time.Second) {
+		log.Printf("shutdown: write queue not drained (queue=%d inflight=%d)",
+			len(db.queue), atomic.LoadInt64(&db.writeInFlight))
+	}
+
+	// 3. Stop the writers (they flush whatever is left) and wait for them:
+	// alerts and forwarded messages are produced by writers.
+	stopWriters()
+	if !waitTimeout(db.writerWG.Wait, 10*time.Second) {
+		log.Printf("shutdown: writers did not stop within 10s")
+	}
+
+	// 4. Downstream queues: alerts, events (flushed every 5s), forwarder.
+	if !waitUntil(func() bool {
+		return len(db.alertChan) == 0 && len(db.eventQueue) == 0 && len(db.forwarder.queue) == 0
+	}, 8*time.Second) {
+		log.Printf("shutdown: downstream queues not drained (alerts=%d events=%d fwd=%d)",
+			len(db.alertChan), len(db.eventQueue), len(db.forwarder.queue))
+	}
+	log.Printf("shutdown: intake closed and queues drained in %s", time.Since(t0).Round(time.Millisecond))
+
+	// 5. Bounded HTTP shutdown. SSE streams end via api.closing; anything
+	// still stuck after 5s is force-closed so db.Close() always runs.
 	shStart := time.Now()
-	shCtx, shCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	shCtx, shCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	if err := httpServer.Shutdown(shCtx); err != nil {
 		log.Printf("http shutdown: %v — force closing connections", err)
 		_ = httpServer.Close()

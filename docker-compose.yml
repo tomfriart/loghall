@@ -24,6 +24,9 @@ services:
       SYSLOG_TCP_PORT: "5514"
       HTTP_PORT: "8080"
       STATIC_DIR: "/static"
+      # cap for log-storage caches (default 512MiB); without it the library
+      # sizes caches to 60% of the whole host's RAM
+      CACHE_MEMORY: "512MiB"
       # optional: set UI_PASSWORD in .env to require basic auth on the UI
       UI_PASSWORD: "${UI_PASSWORD:-}"
     volumes:
