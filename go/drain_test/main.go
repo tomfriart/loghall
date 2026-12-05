@@ -21,12 +21,19 @@ func main() {
 	duration := flag.Int("duration", 30, "test duration in seconds")
 	flag.Parse()
 
-	totalRate := *rate
-	perHost := totalRate / *hosts
+	perHost := *rate / *hosts
+	socksPerHost := 16
+	if perHost > 2000 {
+		socksPerHost = 32
+	}
+	if perHost > 10000 {
+		socksPerHost = 64
+	}
+	totalSocks := *hosts * socksPerHost
 	sec := time.Duration(*duration) * time.Second
 
-	fmt.Printf("Multi-host burst test: %d hosts x %d msg/s = %d msg/s for %ds\n",
-		*hosts, perHost, totalRate, *duration)
+	fmt.Printf("Multi-host burst test: %d hosts x %d msg/s = %d msg/s for %ds (%d goroutines)\n",
+		*hosts, perHost, *rate, *duration, totalSocks)
 
 	var totalSent int64
 	var wg sync.WaitGroup
@@ -34,12 +41,11 @@ func main() {
 	start := time.Now()
 	deadline := start.Add(sec)
 
-	// Use multiple goroutines per host for high rates
-	socksPerHost := 1
-	if perHost > 5000 {
-		socksPerHost = 4
+	addr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", *target, *udpPort))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "resolve: %v\n", err)
+		os.Exit(1)
 	}
-	totalSocks := *hosts * socksPerHost
 
 	for s := 0; s < totalSocks; s++ {
 		wg.Add(1)
@@ -47,15 +53,6 @@ func main() {
 			defer wg.Done()
 			hostID := (sockID / socksPerHost) + 1
 			hostName := fmt.Sprintf("host-%02d.example.com", hostID)
-			msg := fmt.Sprintf("<134>1 2026-07-30T12:00:00Z %s app 1234 - - test message %d from %s\n",
-				hostName, sockID, hostName)
-			msgBytes := []byte(msg)
-
-			addr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", *target, *udpPort))
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "resolve: %v\n", err)
-				return
-			}
 
 			conn, err := net.DialUDP("udp", nil, addr)
 			if err != nil {
@@ -63,42 +60,23 @@ func main() {
 				return
 			}
 			defer conn.Close()
+			conn.SetWriteBuffer(8 * 1024 * 1024)
 
-			// Increase send buffer
-			conn.SetWriteBuffer(4 * 1024 * 1024)
+			precomputed := make([][]byte, 100)
+			for i := range precomputed {
+				precomputed[i] = []byte(fmt.Sprintf("<134>1 2026-07-30T12:00:00Z %s app 1234 - - burst %d seq %d\n",
+					hostName, sockID, i))
+			}
 
-			ratePerSock := perHost / socksPerHost
-			interval := time.Second / time.Duration(ratePerSock)
-			if ratePerSock <= 5000 {
-				ticker := time.NewTicker(interval)
-				defer ticker.Stop()
-				for time.Now().Before(deadline) {
-					<-ticker.C
-					conn.Write(msgBytes)
-					atomic.AddInt64(&totalSent, 1)
+			for time.Now().Before(deadline) {
+				for i := 0; i < 100; i++ {
+					conn.Write(precomputed[i])
 				}
-			} else {
-				batchSize := ratePerSock / 10
-				if batchSize > 2000 {
-					batchSize = 2000
-				}
-				batchInterval := time.Duration(batchSize) * interval
-				for time.Now().Before(deadline) {
-					t0 := time.Now()
-					for i := 0; i < batchSize; i++ {
-						conn.Write(msgBytes)
-						atomic.AddInt64(&totalSent, 1)
-					}
-					elapsed := time.Since(t0)
-					if elapsed < batchInterval {
-						time.Sleep(batchInterval - elapsed)
-					}
-				}
+				atomic.AddInt64(&totalSent, 100)
 			}
 		}(s)
 	}
 
-	// monitor goroutine
 	go func() {
 		ticker := time.NewTicker(1 * time.Second)
 		defer ticker.Stop()
@@ -110,7 +88,6 @@ func main() {
 		for i := 1; time.Now().Before(deadline.Add(time.Second)); i++ {
 			<-ticker.C
 			sent := atomic.LoadInt64(&totalSent)
-
 			stored, qlen := queryStats(*target, *webPort)
 			deltaStored := stored - prevStored
 			prevStored = stored

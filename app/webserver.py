@@ -163,6 +163,14 @@ def make_handler(db, broadcaster, auth_user, auth_password, version):
                 if path == "/api/settings":
                     def op(c):
                         db.set_settings(c, body)
+                        if db.forwarder:
+                            db.forwarder.configure(
+                                enabled=db._get_setting(c, "forward_enabled", "0") == "1",
+                                host=db._get_setting(c, "forward_host", ""),
+                                port=int(db._get_setting(c, "forward_port", "514") or 514),
+                                proto=db._get_setting(c, "forward_proto", "udp"),
+                                min_severity=int(db._get_setting(c, "forward_min_severity", "7") or 7),
+                            )
                         self._settings_get(c)
                     return self._with_cursor(op)
                 if path == "/api/retention/hosts":

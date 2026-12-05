@@ -1,9 +1,10 @@
-__pycache__/
-*.pyc
-*.pyo
 .git/
 .env
 data/
-*.db
-*.db-wal
-*.db-shm
+loghall-data/
+loghall-dev.log
+__pycache__/
+*.pyc
+.DS_Store
+go/loghall
+go/loghall.exe

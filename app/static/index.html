@@ -111,16 +111,9 @@
     </div>
     <div style="padding:8px 16px 4px;background:var(--panel);border-bottom:1px solid var(--border);flex-shrink:0">
       <canvas id="h-density" height="48" style="width:100%;height:48px;cursor:crosshair;display:block"></canvas>
-      <div style="display:flex;justify-content:space-between;align-items:center;font-family:var(--mono);font-size:10px;color:var(--muted);margin-top:2px">
+      <div style="display:flex;justify-content:space-between;font-family:var(--mono);font-size:10px;color:var(--muted);margin-top:2px">
         <span id="h-t0"></span>
-        <div style="display:flex;gap:6px;align-items:center">
-          <button class="btn" data-hjump="300" title="Jump to 5 min ago" style="padding:2px 6px;font-size:10px">5m</button>
-          <button class="btn" data-hjump="900" title="Jump to 15 min ago" style="padding:2px 6px;font-size:10px">15m</button>
-          <button class="btn" data-hjump="3600" title="Jump to 1h ago" style="padding:2px 6px;font-size:10px">1h</button>
-          <button class="btn" data-hjump="21600" title="Jump to 6h ago" style="padding:2px 6px;font-size:10px">6h</button>
-          <button class="btn" data-hjump="86400" title="Jump to 24h ago" style="padding:2px 6px;font-size:10px">24h</button>
-          <button class="btn" data-hjump="0" title="Jump to now" style="padding:2px 6px;font-size:10px;color:var(--sev6)">now</button>
-        </div>
+        <span style="opacity:.7">click the chart to jump · newest first, scroll down for older</span>
         <span id="h-t1"></span>
       </div>
     </div>
@@ -193,131 +186,138 @@
 
   <!-- Settings -->
   <section class="view" id="view-settings">
-    <div class="pad" style="max-width:680px">
-      <div class="panel-h">Server</div>
-      <div class="kv" id="settings-kv"></div>
+    <div class="pad" style="max-width:1200px;margin:0 auto">
+      <div class="settings-grid">
+        <div>
+          <div class="panel-h">Server</div>
+          <div class="kv" id="settings-kv"></div>
 
-      <div class="panel-h">Storage</div>
-      <div class="kv" id="storage-kv"></div>
-      <div id="storage-bar" style="height:10px;border:1px solid var(--border);border-radius:5px;overflow:hidden;display:flex;margin:6px 0 2px">
-        <div id="bar-db" style="background:var(--accent)" title="log database"></div>
-        <div id="bar-other" style="background:#3a4b6b" title="other data on disk"></div>
-      </div>
-      <div style="font-size:11px;color:var(--muted);font-family:var(--mono)">
-        <span style="color:var(--accent)">■</span> log database&nbsp;&nbsp;
-        <span style="color:#3a4b6b">■</span> other&nbsp;&nbsp;
-        <span>□ free</span>
-      </div>
+          <div class="panel-h">Storage</div>
+          <div class="kv" id="storage-kv"></div>
+          <div id="storage-bar" style="height:10px;border:1px solid var(--border);border-radius:5px;overflow:hidden;display:flex;margin:6px 0 2px">
+            <div id="bar-db" style="background:var(--accent)" title="log database"></div>
+            <div id="bar-other" style="background:#3a4b6b" title="other data on disk"></div>
+          </div>
+          <div style="font-size:11px;color:var(--muted);font-family:var(--mono)">
+            <span style="color:var(--accent)">■</span> log database&nbsp;&nbsp;
+            <span style="color:#3a4b6b">■</span> other&nbsp;&nbsp;
+            <span>□ free</span>
+          </div>
 
-      <div class="panel-h">Date &amp; time</div>
-      <p style="color:var(--muted);font-size:12px;margin-bottom:8px">
-        How timestamps are shown everywhere in the UI. Saved on the server, so
-        every browser sees the same format.</p>
-      <div class="rule-form" style="grid-template-columns:2fr 1fr 1fr auto">
-        <div><div class="f-label">Time zone</div>
-          <select class="field" id="s-tz"><option value="">browser default</option></select></div>
-        <div><div class="f-label">Clock</div>
-          <select class="field" id="s-clock">
-            <option value="24">24-hour</option>
-            <option value="12">12-hour</option>
-          </select></div>
-        <div><div class="f-label">Date order</div>
-          <select class="field" id="s-date">
-            <option value="ymd">YYYY-MM-DD</option>
-            <option value="dmy">DD/MM/YYYY</option>
-            <option value="mdy">MM/DD/YYYY</option>
-          </select></div>
-        <div style="align-self:end"><button class="btn primary" id="btn-save-display">Save</button></div>
-      </div>
+          <div class="panel-h">Date &amp; time</div>
+          <p style="color:var(--muted);font-size:12px;margin-bottom:8px">
+            How timestamps are shown everywhere in the UI. Saved on the server, so
+            every browser sees the same format.</p>
+          <div class="rule-form" style="grid-template-columns:2fr 1fr 1fr auto">
+            <div><div class="f-label">Time zone</div>
+              <select class="field" id="s-tz"><option value="">browser default</option></select></div>
+            <div><div class="f-label">Clock</div>
+              <select class="field" id="s-clock">
+                <option value="24">24-hour</option>
+                <option value="12">12-hour</option>
+              </select></div>
+            <div><div class="f-label">Date order</div>
+              <select class="field" id="s-date">
+                <option value="ymd">YYYY-MM-DD</option>
+                <option value="dmy">DD/MM/YYYY</option>
+                <option value="mdy">MM/DD/YYYY</option>
+              </select></div>
+            <div style="align-self:end"><button class="btn primary" id="btn-save-display">Save</button></div>
+          </div>
 
-      <div class="panel-h">Retention</div>
-      <p style="color:var(--muted);font-size:12px;margin-bottom:8px">
-        Entries older than the global retention are deleted automatically.
-        Per-host rules override the global value for that host only.</p>
-      <div class="rule-form" style="grid-template-columns:1fr 1fr auto">
-        <div><div class="f-label">Global retention (days)</div>
-          <input class="field" id="s-days" type="number" min="1" max="3650"></div>
-        <div><div class="f-label">Compress after (days, 0 = off)</div>
-          <input class="field" id="s-compress" type="number" min="0" max="3650"></div>
-        <div style="align-self:end"><button class="btn primary" id="btn-save-retention">Save</button></div>
-      </div>
-      <p style="color:var(--muted);font-size:12px;margin:4px 0 8px">
-        Compression shrinks the message text of entries older than the horizon
-        and removes them from the full-text index — they stay browsable and
-        exportable, but text search only covers the uncompressed window.</p>
-      <div class="rule-form" style="grid-template-columns:2fr 1fr auto">
-        <input class="field" id="hr-host" placeholder="Host name" list="hr-hosts">
-        <datalist id="hr-hosts"></datalist>
-        <input class="field" id="hr-days" type="number" min="1" max="3650" placeholder="Days">
-        <button class="btn" id="btn-hr-add">Add host rule</button>
-      </div>
-      <table class="plain">
-        <thead><tr><th>Host</th><th>Retention</th><th></th></tr></thead>
-        <tbody id="hr-body"></tbody>
-      </table>
+          <div class="panel-h">Retention</div>
+          <p style="color:var(--muted);font-size:12px;margin-bottom:8px">
+            Entries older than the global retention are deleted automatically.
+            Per-host rules override the global value for that host only.</p>
+          <div class="rule-form" style="grid-template-columns:1fr 1fr auto">
+            <div><div class="f-label">Global retention (days)</div>
+              <input class="field" id="s-days" type="number" min="1" max="3650"></div>
+            <div><div class="f-label">Compress after (days, 0 = off)</div>
+              <input class="field" id="s-compress" type="number" min="0" max="3650"></div>
+            <div style="align-self:end"><button class="btn primary" id="btn-save-retention">Save</button></div>
+          </div>
+          <p style="color:var(--muted);font-size:12px;margin:4px 0 8px">
+            Compression shrinks the message text of entries older than the horizon
+            and removes them from the full-text index — they stay browsable and
+            exportable, but text search only covers the uncompressed window.</p>
+          <div class="rule-form" style="grid-template-columns:2fr 1fr auto">
+            <input class="field" id="hr-host" placeholder="Host name" list="hr-hosts">
+            <datalist id="hr-hosts"></datalist>
+            <input class="field" id="hr-days" type="number" min="1" max="3650" placeholder="Days">
+            <button class="btn" id="btn-hr-add">Add host rule</button>
+          </div>
+          <table class="plain">
+            <thead><tr><th>Host</th><th>Retention</th><th></th></tr></thead>
+            <tbody id="hr-body"></tbody>
+          </table>
 
-      <div class="panel-h">Per-severity retention</div>
-      <p style="color:var(--muted);font-size:12px;margin-bottom:8px">
-        Give severities their own lifetime — e.g. keep debug 3 days but errors
-        90 days. Host rules take precedence over severity rules.</p>
-      <div class="rule-form" style="grid-template-columns:2fr 1fr auto">
-        <select class="field" id="sr-sev"></select>
-        <input class="field" id="sr-days" type="number" min="1" max="3650" placeholder="Days">
-        <button class="btn" id="btn-sr-add">Add severity rule</button>
-      </div>
-      <table class="plain">
-        <thead><tr><th>Severity</th><th>Retention</th><th></th></tr></thead>
-        <tbody id="sr-body"></tbody>
-      </table>
+          <div class="panel-h">Per-severity retention</div>
+          <p style="color:var(--muted);font-size:12px;margin-bottom:8px">
+            Give severities their own lifetime — e.g. keep debug 3 days but errors
+            90 days. Host rules take precedence over severity rules.</p>
+          <div class="rule-form" style="grid-template-columns:2fr 1fr auto">
+            <select class="field" id="sr-sev"></select>
+            <input class="field" id="sr-days" type="number" min="1" max="3650" placeholder="Days">
+            <button class="btn" id="btn-sr-add">Add severity rule</button>
+          </div>
+          <table class="plain">
+            <thead><tr><th>Severity</th><th>Retention</th><th></th></tr></thead>
+            <tbody id="sr-body"></tbody>
+          </table>
+        </div>
 
-      <div class="panel-h">Log forwarding (relay)</div>
-      <p style="color:var(--muted);font-size:12px;margin-bottom:8px">
-        Re-send received messages (raw, as they arrived) to another syslog
-        server — e.g. a SIEM — while keeping the local searchable copy.</p>
-      <div class="rule-form" style="grid-template-columns:auto 2fr 1fr 1fr 2fr auto">
-        <label class="sev-row" style="align-self:end"><input type="checkbox" id="fw-on"> enable</label>
-        <div><div class="f-label">Destination host</div><input class="field" id="fw-host" placeholder="siem.example.com"></div>
-        <div><div class="f-label">Port</div><input class="field" id="fw-port" type="number" min="1" max="65535" value="514"></div>
-        <div><div class="f-label">Protocol</div><select class="field" id="fw-proto"><option value="udp">UDP</option><option value="tcp">TCP</option></select></div>
-        <div><div class="f-label">Forward severities</div><select class="field" id="fw-sev"></select></div>
-        <div style="align-self:end"><button class="btn primary" id="btn-save-fw">Save</button></div>
-      </div>
-      <div class="kv" id="fw-status" style="margin-top:6px"></div>
+        <div>
+          <div class="panel-h">Log forwarding (relay)</div>
+          <p style="color:var(--muted);font-size:12px;margin-bottom:8px">
+            Re-send received messages (raw, as they arrived) to another syslog
+            server — e.g. a SIEM — while keeping the local searchable copy.</p>
+          <div class="rule-form" style="grid-template-columns:auto 1fr">
+            <label class="sev-row" style="align-self:end"><input type="checkbox" id="fw-on"> enable</label>
+            <div></div>
+            <div><div class="f-label">Destination host</div><input class="field" id="fw-host" placeholder="siem.example.com"></div>
+            <div><div class="f-label">Port</div><input class="field" id="fw-port" type="number" min="1" max="65535" value="514"></div>
+            <div><div class="f-label">Protocol</div><select class="field" id="fw-proto"><option value="udp">UDP</option><option value="tcp">TCP</option></select></div>
+            <div><div class="f-label">Forward severities</div><select class="field" id="fw-sev"></select></div>
+            <div style="align-self:end"><button class="btn primary" id="btn-save-fw">Save</button></div>
+          </div>
+          <div class="kv" id="fw-status" style="margin-top:6px"></div>
 
-      <div class="panel-h">Sender allowlist</div>
-      <p style="color:var(--muted);font-size:12px;margin-bottom:8px">
-        Comma-separated IPs or CIDR ranges allowed to send syslog
-        (e.g. <span style="font-family:var(--mono)">10.0.0.0/8, 192.168.1.50</span>).
-        Empty = accept from anywhere. The web UI is not affected.</p>
-      <div class="rule-form" style="grid-template-columns:3fr auto">
-        <input class="field" id="s-allow" placeholder="empty = allow all senders">
-        <button class="btn primary" id="btn-save-allow">Save</button>
-      </div>
-      <div class="kv"><span class="k">Rejected packets</span><span class="v" id="allow-rejected">0</span></div>
+          <div class="panel-h">Sender allowlist</div>
+          <p style="color:var(--muted);font-size:12px;margin-bottom:8px">
+            Comma-separated IPs or CIDR ranges allowed to send syslog
+            (e.g. <span style="font-family:var(--mono)">10.0.0.0/8, 192.168.1.50</span>).
+            Empty = accept from anywhere. The web UI is not affected.</p>
+          <div class="rule-form" style="grid-template-columns:1fr auto">
+            <input class="field" id="s-allow" placeholder="empty = allow all senders">
+            <button class="btn primary" id="btn-save-allow">Save</button>
+          </div>
+          <div class="kv"><span class="k">Rejected packets</span><span class="v" id="allow-rejected">0</span></div>
 
-      <div class="panel-h">Service log</div>
-      <p style="color:var(--muted);font-size:12px;margin-bottom:8px">
-        Background-service events: crashes and recoveries of the writer,
-        retention, backfill, counter resync, listeners and forwarder. The
-        newest 100 are shown; 500 are kept.</p>
-      <div id="svc-log" style="max-height:260px;overflow-y:auto;border:1px solid var(--border);border-radius:4px;padding:6px 10px;font-family:var(--mono);font-size:12px"></div>
+          <div class="panel-h">Service log</div>
+          <p style="color:var(--muted);font-size:12px;margin-bottom:8px">
+            Background-service events: crashes and recoveries of the writer,
+            retention, backfill, counter resync, listeners and forwarder. The
+            newest 100 are shown; 500 are kept.</p>
+          <div id="svc-log" style="max-height:420px;overflow-y:auto;border:1px solid var(--border);border-radius:4px;padding:6px 10px;font-family:var(--mono);font-size:12px"></div>
 
-      <div class="panel-h">Maintenance</div>
-      <p style="color:var(--muted);font-size:12px;margin-bottom:10px">
-        <b>Rebuild statistics</b> recomputes all charts, host counts and totals
-        from the raw stored logs — use it if the dashboard, hosts view or the
-        History density chart disagree with what is actually stored (e.g. after
-        upgrading from an older version). Runs in the background; logs never
-        stop being ingested. Completion appears in the service log above.
-      </p>
-      <div class="btn-row" style="margin-bottom:14px">
-        <button class="btn" id="btn-rebuild">Rebuild statistics</button>
+          <div class="panel-h">Maintenance</div>
+          <p style="color:var(--muted);font-size:12px;margin-bottom:10px">
+            <b>Rebuild statistics</b> recomputes all charts, host counts and totals
+            from the raw stored logs — use it if the dashboard, hosts view or the
+            History density chart disagree with what is actually stored (e.g. after
+            upgrading from an older version). Runs in the background; logs never
+            stop being ingested. Completion appears in the service log above.
+          </p>
+          <div class="btn-row" style="margin-bottom:14px">
+            <button class="btn" id="btn-rebuild">Rebuild statistics</button>
+          </div>
+          <p style="color:var(--muted);font-size:12px;margin-bottom:10px">
+            Ports and defaults are configured with environment variables — see the README.
+            Clearing deletes every stored log entry and alert; it cannot be undone.
+          </p>
+          <button class="btn danger" id="btn-clear">Delete all logs…</button>
+        </div>
       </div>
-      <p style="color:var(--muted);font-size:12px;margin-bottom:10px">
-        Ports and defaults are configured with environment variables — see the README.
-        Clearing deletes every stored log entry and alert; it cannot be undone.
-      </p>
-      <button class="btn danger" id="btn-clear">Delete all logs…</button>
     </div>
   </section>
 </main>
@@ -333,6 +333,6 @@
   <div class="d-body" id="drawer-body"></div>
 </div>
 
-<script src="/static/app.js"></script>
+<script src="/static/app.js?v=2"></script>
 </body>
 </html>

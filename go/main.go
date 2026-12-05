@@ -2,18 +2,26 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log"
 	"math"
+	"mime"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"regexp"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,11 +29,37 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/VictoriaMetrics/VictoriaLogs/lib/logstorage"
+	syslog "github.com/leodido/go-syslog/v4"
+	"github.com/leodido/go-syslog/v4/auto"
+	"github.com/leodido/go-syslog/v4/ciscoios"
+	"github.com/leodido/go-syslog/v4/rfc3164"
+	"github.com/leodido/go-syslog/v4/rfc5424"
 )
 
-const VERSION = "3.0.0"
+// VERSION is the release version. BUILD_NUM and BUILD_DATE are stamped at
+// build time via -ldflags (see Dockerfile.go):
+//
+//	-X main.BUILD_NUM=<epoch-seconds> -X main.BUILD_DATE=<RFC3339 UTC>
+//
+// Untamped dev builds report "dev" with an empty date.
+var (
+	VERSION    = "4.0.0"
+	BUILD_NUM  = "dev"
+	BUILD_DATE = ""
+	// processStart feeds /api/health uptime for 24/7 monitoring.
+	processStart = time.Now()
+)
+
+// buildInfo renders "v4.0.0 (build 1790…, 2026-09-27T12:00:00Z)" for the
+// banner, startup event, and logs. Short form when unstamped.
+func buildInfo() string {
+	s := "v" + VERSION + " (build " + BUILD_NUM
+	if BUILD_DATE != "" {
+		s += ", " + BUILD_DATE
+	}
+	return s + ")"
+}
 
 // ── config ──
 
@@ -34,11 +68,7 @@ type config struct {
 	UDPPort       int
 	TCPPort       int
 	HTTPPort      int
-	DBHost        string
-	DBPort        int
-	DBName        string
-	DBUser        string
-	DBPassword    string
+	DataDir       string
 	RetentionDays int
 	UIUser        string
 	UIPassword    string
@@ -66,119 +96,33 @@ func loadConfig() config {
 		UDPPort:       envInt("SYSLOG_UDP_PORT", 5514),
 		TCPPort:       envInt("SYSLOG_TCP_PORT", 5514),
 		HTTPPort:      envInt("HTTP_PORT", 8080),
-		DBHost:        envStr("DB_HOST", "localhost"),
-		DBPort:        envInt("DB_PORT", 5432),
-		DBName:        envStr("DB_NAME", "loghall"),
-		DBUser:        envStr("DB_USER", "loghall"),
-		DBPassword:    envStr("DB_PASSWORD", "loghall"),
+		DataDir:       envStr("DATA_DIR", "./data"),
 		RetentionDays: envInt("RETENTION_DAYS", 30),
 		UIUser:        envStr("UI_USER", "admin"),
 		UIPassword:    envStr("UI_PASSWORD", ""),
 	}
 }
 
-// ── schema ──
-
-const SCHEMA = `
-CREATE TABLE IF NOT EXISTS logs (
-  id BIGSERIAL PRIMARY KEY,
-  received_at DOUBLE PRECISION NOT NULL,
-  ts TEXT,
-  host TEXT, app TEXT, procid TEXT, msgid TEXT,
-  facility SMALLINT, severity SMALLINT,
-  proto TEXT, src_ip TEXT,
-  message TEXT, raw TEXT,
-  structured JSONB
-);
-CREATE INDEX IF NOT EXISTS idx_logs_received ON logs(received_at);
-CREATE INDEX IF NOT EXISTS idx_logs_host ON logs(host);
-CREATE INDEX IF NOT EXISTS idx_logs_sev ON logs(severity);
-CREATE INDEX IF NOT EXISTS idx_logs_app ON logs(app);
-
-CREATE TABLE IF NOT EXISTS rules (
-  id SERIAL PRIMARY KEY,
-  name TEXT NOT NULL,
-  enabled INTEGER DEFAULT 1,
-  pattern TEXT DEFAULT '',
-  is_regex INTEGER DEFAULT 0,
-  max_severity INTEGER DEFAULT 7,
-  host TEXT DEFAULT '',
-  app TEXT DEFAULT '',
-  created_at DOUBLE PRECISION
-);
-
-CREATE TABLE IF NOT EXISTS alerts (
-  id BIGSERIAL PRIMARY KEY,
-  rule_id INTEGER,
-  rule_name TEXT,
-  log_id BIGINT,
-  host TEXT, severity SMALLINT, message TEXT,
-  created_at DOUBLE PRECISION,
-  acked INTEGER DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_alerts_created ON alerts(created_at);
-
-CREATE TABLE IF NOT EXISTS settings (
-  key TEXT PRIMARY KEY,
-  value TEXT
-);
-
-CREATE TABLE IF NOT EXISTS host_retention (
-  host TEXT PRIMARY KEY,
-  days INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS agg_minute (
-  bucket DOUBLE PRECISION NOT NULL,
-  host TEXT NOT NULL,
-  app TEXT NOT NULL,
-  c0 INTEGER DEFAULT 0, c1 INTEGER DEFAULT 0, c2 INTEGER DEFAULT 0, c3 INTEGER DEFAULT 0,
-  c4 INTEGER DEFAULT 0, c5 INTEGER DEFAULT 0, c6 INTEGER DEFAULT 0, c7 INTEGER DEFAULT 0,
-  n INTEGER DEFAULT 0,
-  PRIMARY KEY (bucket, host, app)
-);
-CREATE INDEX IF NOT EXISTS idx_agg_bucket ON agg_minute(bucket);
-
-CREATE TABLE IF NOT EXISTS agg_host (
-  host TEXT PRIMARY KEY,
-  n BIGINT DEFAULT 0,
-  last_seen DOUBLE PRECISION,
-  worst INTEGER DEFAULT 7
-);
-
-CREATE TABLE IF NOT EXISTS counters (
-  key TEXT PRIMARY KEY,
-  value BIGINT
-);
-
-CREATE TABLE IF NOT EXISTS severity_retention (
-  severity SMALLINT PRIMARY KEY,
-  days INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS service_events (
-  id SERIAL PRIMARY KEY,
-  created_at DOUBLE PRECISION,
-  source TEXT,
-  level TEXT,
-  message TEXT
-);
-
-CREATE TABLE IF NOT EXISTS saved_views (
-  id SERIAL PRIMARY KEY,
-  name TEXT NOT NULL,
-  hash TEXT NOT NULL,
-  created_at DOUBLE PRECISION
-);
-`
-
 // ── parser ──
 
 var (
-	rfc5424Re = regexp.MustCompile(`^<(\d{1,3})>(\d)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s?(.*)$`)
-	rfc3164Re = regexp.MustCompile(`^<(\d{1,3})>([A-Z][a-z]{2}\s+\d{1,2}\s\d{2}:\d{2}:\d{2})\s+(\S+)\s?(.*)$`)
-	tagRe     = regexp.MustCompile(`^([\w\.\-/]+)(?:\[(\d+)\])?:\s?(.*)$`)
-	priRe     = regexp.MustCompile(`^<(\d{1,3})>`)
+	rfc5424Re     = regexp.MustCompile(`^<(\d{1,3})>(\d)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s?(.*)$`)
+	rfc3164Re     = regexp.MustCompile(`^<(\d{1,3})>([A-Z][a-z]{2}\s+\d{1,2}\s\d{2}:\d{2}:\d{2})\s+(\S+)\s?(.*)$`)
+	rfc3164BareRe = regexp.MustCompile(`^([A-Z][a-z]{2}\s+\d{1,2}\s\d{2}:\d{2}:\d{2})\s+(\S+)\s?(.*)$`)
+	tagRe         = regexp.MustCompile(`^([\w\.\-/]+)(?:\[(\d+)\])?:\s?(.*)$`)
+	tagReParen    = regexp.MustCompile(`^([\w\.\-/]+)(?:\[(\d+)\])?\)?:\s?(.*)$`)
+	tagNoColonRe  = regexp.MustCompile(`([\w\.\-/]+)\[(\d+)\]`)
+	priRe         = regexp.MustCompile(`^<(\d{1,3})>`)
+	tagColonRe    = regexp.MustCompile(`([\w\.\-/]+):\s`)
+	isoBareRe     = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:?\d{2})?)\s+(\S+)\s+(.*)$`)
+	bsdParenRe    = regexp.MustCompile(`^([A-Z][a-z]{2}\s+\d{1,2}\s\d{2}:\d{2}:\d{2})\s+\(([^)]+)\)\s?(.*)$`)
+	// RFC 5424 without <PRI> prefix (relay-stripped): VERSION SP TIMESTAMP SP HOSTNAME SP APP-NAME SP PROCID SP MSGID SP STRUCTURED-DATA [SP MSG]
+	rfc5424NoPriRe = regexp.MustCompile(`^(\d)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(.*)$`)
+
+	// Cisco IOS: <PRI>:TIMESTAMP ... (colon after PRI, not space)
+	ciscoColonPriRe = regexp.MustCompile(`^<(\d{1,3})>:([A-Z][a-z]{2}\s+\d{1,2}\s\d{2}:\d{2}:\d{2}):?\s+(.*)$`)
+	// Cisco IOS with * prefix: *Dec 15 10:30:45.123: message
+	ciscoStarTsRe = regexp.MustCompile(`^\*([A-Z][a-z]{2}\s+\d{1,2}\s\d{2}:\d{2}:\d{2}(?:\.\d+)?):?\s+(.*)$`)
 
 	months = map[string]int{
 		"Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
@@ -203,7 +147,60 @@ type logEntry struct {
 	Structured map[string]interface{} `json:"structured"`
 }
 
+// parseSyslog is the two-stage front-end:
+//
+// Stage 1 — leodido/go-syslog v4 auto machine: the same strict RFC 3164/5424
+// parsing library Telegraf's syslog input is built on. Handles canonical
+// <PRI>-prefixed RFC 5424, RFC 3164 and Cisco IOS colon-prefixed messages.
+// Stage 2 — parseSyslogFallback: the legacy hand-written chain for every
+// vendor format the strict machine rejects (bare BSD, Cisco *-timestamps,
+// Fortinet key=value, PRI-only, relay-stripped 5424, last-resort tag hunt).
+//
+// A message is only accepted from stage 1 when the strict machine parsed it
+// AND the mapping produces a structurally valid entry; otherwise stage 2 runs.
+var leodidoMachines = sync.Pool{
+	New: func() any {
+		return auto.NewMachine(
+			auto.WithRFC3164Options(
+				rfc3164.WithYear(rfc3164.CurrentYear{}),
+				rfc3164.WithCiscoIOSComponents(ciscoios.All),
+			),
+		)
+	},
+}
+
 func parseSyslog(raw string, srcIP string) logEntry {
+	raw = sanitizeSyslogLine(raw)
+	// Every format stage 1 handles starts with '<'; skip the machine for
+	// vendor formats (bare BSD, ISO, key=value, plain text) entirely.
+	if len(raw) > 0 && raw[0] == '<' {
+		m := leodidoMachines.Get().(syslog.Machine)
+		msg, err := m.Parse([]byte(raw))
+		leodidoMachines.Put(m)
+		if err == nil && msg != nil {
+			if e, ok := leodidoToEntry(msg, raw, srcIP); ok {
+				return e
+			}
+		}
+	}
+	return parseSyslogFallback(raw, srcIP)
+}
+
+// sanitizeSyslogLine strips NUL bytes (PostgreSQL UTF-8 rejects 0x00),
+// trailing CRLF and embedded newlines (syslog messages are single-line per
+// RFC; some devices like Check Point embed literal newlines in payloads).
+func sanitizeSyslogLine(raw string) string {
+	raw = strings.ReplaceAll(raw, "\x00", "")
+	raw = strings.TrimRight(raw, "\r\n")
+	if strings.ContainsAny(raw, "\r\n") {
+		raw = strings.ReplaceAll(raw, "\r", "")
+		raw = strings.ReplaceAll(raw, "\n", " ")
+	}
+	return raw
+}
+
+func parseSyslogFallback(raw string, srcIP string) logEntry {
+	raw = sanitizeSyslogLine(raw)
 	e := logEntry{
 		ReceivedAt: float64(time.Now().UnixNano()) / 1e9,
 		Host:       srcIP,
@@ -216,6 +213,7 @@ func parseSyslog(raw string, srcIP string) logEntry {
 		Raw:        raw,
 	}
 
+	// ── RFC 5424 with <PRI>VERSION ──
 	if m := rfc5424Re.FindStringSubmatch(raw); m != nil && m[2] == "1" {
 		pri, _ := strconv.Atoi(m[1])
 		if pri <= 191 {
@@ -223,6 +221,9 @@ func parseSyslog(raw string, srcIP string) logEntry {
 		}
 		ts := m[3]
 		if ts != "-" {
+			if strings.HasSuffix(ts, "Z") {
+				ts = ts[:len(ts)-1] + "+00:00"
+			}
 			e.Ts = &ts
 		}
 		for i, f := range []string{"host", "app", "procid", "msgid"} {
@@ -253,6 +254,65 @@ func parseSyslog(raw string, srcIP string) logEntry {
 		return e
 	}
 
+	// ── Cisco IOS: <PRI>:TIMESTAMP ... (colon after PRI, not space) ──
+	if m := ciscoColonPriRe.FindStringSubmatch(raw); m != nil {
+		pri, _ := strconv.Atoi(m[1])
+		if pri <= 191 {
+			e.Facility, e.Severity = pri/8, pri%8
+		}
+		ts := parse3164Ts(m[2])
+		e.Ts = &ts
+		rest := strings.TrimSpace(m[3])
+		// Cisco IOS format: "HOST: %FAC-SEV-MNEMONIC: msg" or "%FAC-SEV-MNEMONIC: msg" (no host)
+		if strings.HasPrefix(rest, "%") {
+			// no separate host — mnemonic comes first
+			colonIdx := strings.Index(rest, ": ")
+			if colonIdx > 0 {
+				mnemonic := strings.TrimPrefix(rest[:colonIdx], "%")
+				e.Message = rest[colonIdx+2:]
+				if fm := strings.SplitN(mnemonic, "-", 3); len(fm) >= 2 {
+					e.App = mnemonic
+				} else {
+					e.App = mnemonic
+				}
+			} else {
+				e.Message = rest
+			}
+		} else {
+			parts := strings.SplitN(rest, ": ", 2)
+			if len(parts) == 2 {
+				e.Host = strings.TrimSpace(parts[0])
+				msgPart := parts[1]
+				if strings.HasPrefix(msgPart, "%") {
+					// Extract mnemonic up to next ": " or end
+					mnEnd := strings.Index(msgPart, ": ")
+					if mnEnd > 0 {
+						mnemonic := strings.TrimPrefix(msgPart[:mnEnd], "%")
+						e.App = mnemonic
+						e.Message = msgPart[mnEnd+2:]
+					} else {
+						e.App = strings.TrimPrefix(msgPart, "%")
+						e.Message = msgPart
+					}
+				} else if tm := tagRe.FindStringSubmatch(msgPart); tm != nil {
+					e.App = tm[1]
+					e.Procid = tm[2]
+					e.Message = tm[3]
+					return e
+				} else {
+					e.App = msgPart
+				}
+				if e.Message == "" {
+					e.Message = rest
+				}
+			} else {
+				e.Message = rest
+			}
+		}
+		return e
+	}
+
+	// ── RFC 3164 with <PRI> ──
 	if m := rfc3164Re.FindStringSubmatch(raw); m != nil {
 		pri, _ := strconv.Atoi(m[1])
 		if pri <= 191 {
@@ -266,12 +326,19 @@ func parseSyslog(raw string, srcIP string) logEntry {
 			e.App = tm[1]
 			e.Procid = tm[2]
 			e.Message = tm[3]
+		} else if tm := tagReParen.FindStringSubmatch(rest); tm != nil {
+			e.App = tm[1]
+			e.Procid = tm[2]
+			e.Message = tm[3]
+			// strip leading paren from host (e.g. "(CP-SPL-05" -> "CP-SPL-05")
+			e.Host = strings.TrimPrefix(e.Host, "(")
 		} else {
 			e.Message = rest
 		}
 		return e
 	}
 
+	// ── PRI only (no timestamp/version) ──
 	if m := priRe.FindStringSubmatch(raw); m != nil {
 		pri, _ := strconv.Atoi(m[1])
 		if pri <= 191 {
@@ -280,15 +347,369 @@ func parseSyslog(raw string, srcIP string) logEntry {
 		e.Message = raw[len(m[0]):]
 	}
 
+	// ── RFC 5424 without <PRI> prefix (relay-stripped): VERSION SP TIMESTAMP SP HOSTNAME SP APP-NAME SP PROCID SP MSGID SP SD [SP MSG] ──
+	if e.App == "" {
+		if m := rfc5424NoPriRe.FindStringSubmatch(raw); m != nil {
+			ver, _ := strconv.Atoi(m[1])
+			if ver == 1 {
+				ts := m[2]
+				if strings.HasSuffix(ts, "Z") {
+					ts = ts[:len(ts)-1] + "+00:00"
+				}
+				e.Ts = &ts
+				e.Host = m[3]
+				e.App = m[4]
+				e.Procid = m[5]
+				e.Msgid = m[6]
+				rest := strings.TrimSpace(m[7])
+				sd, msg := parseSD(rest)
+				if sd != nil {
+					e.Structured = sd
+				}
+				e.Message = msg
+				return e
+			}
+		}
+	}
+
+	// ── fallback: bare BSD with parenthesized host (CP-SPL-05 style) ──
+	if e.App == "" {
+		if m := bsdParenRe.FindStringSubmatch(raw); m != nil {
+			ts := parse3164Ts(m[1])
+			e.Ts = &ts
+			inside := strings.TrimSpace(m[2])
+			rest := strings.TrimSpace(m[3])
+			// strip leading ": " from rest if present
+			rest = strings.TrimPrefix(rest, ": ")
+			// inside is "CP-SPL-05 xpand[22297]" — split last token as app[pid]
+			insideParts := strings.Fields(inside)
+			if len(insideParts) >= 2 {
+				e.Host = strings.Join(insideParts[:len(insideParts)-1], " ")
+				tagPart := insideParts[len(insideParts)-1]
+				if tm := tagNoColonRe.FindStringSubmatch(tagPart); tm != nil {
+					e.App = tm[1]
+					e.Procid = tm[2]
+				} else if tm := tagRe.FindStringSubmatch(tagPart); tm != nil {
+					e.App = tm[1]
+					e.Procid = tm[2]
+				} else {
+					e.App = tagPart
+				}
+			} else if len(insideParts) == 1 {
+				e.Host = insideParts[0]
+			}
+			e.Message = rest
+			return e
+		}
+	}
+
+	// ── fallback: Cisco IOS *-prefixed timestamp: *Dec 15 10:30:45.123: message ──
+	if e.App == "" {
+		if m := ciscoStarTsRe.FindStringSubmatch(raw); m != nil {
+			ts := parse3164Ts(m[1])
+			e.Ts = &ts
+			rest := strings.TrimSpace(m[2])
+			// rest is like "%SYSLOG-5-CONFIG_I: msg" or "ROUTER: %SYSLOG-5-CONFIG_I: msg"
+			if strings.HasPrefix(rest, "%") {
+				colonIdx := strings.Index(rest, ": ")
+				if colonIdx > 0 {
+					mnemonic := strings.TrimPrefix(rest[:colonIdx], "%")
+					e.App = mnemonic
+					e.Message = rest[colonIdx+2:]
+				} else {
+					e.App = strings.TrimPrefix(rest, "%")
+					e.Message = rest
+				}
+			} else if tm := tagRe.FindStringSubmatch(rest); tm != nil {
+				e.App = tm[1]
+				e.Procid = tm[2]
+				e.Message = tm[3]
+			} else {
+				e.Message = rest
+			}
+			return e
+		}
+	}
+
+	// ── fallback: bare BSD timestamp without <PRI> ──
+	if e.App == "" {
+		if m := rfc3164BareRe.FindStringSubmatch(raw); m != nil {
+			ts := parse3164Ts(m[1])
+			e.Ts = &ts
+			e.Host = m[2]
+			rest := strings.TrimSpace(m[3])
+			if tm := tagRe.FindStringSubmatch(rest); tm != nil {
+				e.App = tm[1]
+				e.Procid = tm[2]
+				e.Message = tm[3]
+			} else {
+				e.Message = rest
+			}
+			return e
+		}
+	}
+
+	// ── fallback: ISO timestamp without <PRI> (relay/stripped format) ──
+	if e.App == "" {
+		if m := isoBareRe.FindStringSubmatch(raw); m != nil {
+			ts := m[1]
+			if strings.HasSuffix(ts, "Z") {
+				ts = ts[:len(ts)-1] + "+00:00"
+			}
+			e.Ts = &ts
+			e.Host = m[2]
+			rest := strings.TrimSpace(m[3])
+			if tm := tagRe.FindStringSubmatch(rest); tm != nil {
+				e.App = tm[1]
+				e.Procid = tm[2]
+				e.Message = tm[3]
+			} else {
+				// tag[pid] without colon
+				if tm := tagNoColonRe.FindStringSubmatch(rest); tm != nil {
+					e.App = tm[1]
+					e.Procid = tm[2]
+					e.Message = tm[3]
+				} else {
+					// split first word as app, rest as message
+					parts := strings.SplitN(rest, " ", 2)
+					if len(parts) >= 1 {
+						e.App = parts[0]
+					}
+					if len(parts) >= 2 {
+						e.Message = parts[1]
+					}
+				}
+			}
+			return e
+		}
+	}
+
+	// ── fallback: Fortinet/SonicWall key=value format (e.g. "date=2025-01-05 time=12:34:56 devname=...") ──
+	if e.App == "" {
+		// strip PRI if present
+		rest := raw
+		if m := priRe.FindStringSubmatch(rest); m != nil {
+			pri, _ := strconv.Atoi(m[1])
+			if pri <= 191 {
+				e.Facility, e.Severity = pri/8, pri%8
+			}
+			rest = rest[len(m[0]):]
+		}
+		if strings.HasPrefix(rest, "date=") || strings.HasPrefix(rest, "time=") {
+			kvPairs := parseKeyValue(rest)
+			if v, ok := kvPairs["date"]; ok {
+				timeStr := v
+				if t, ok := kvPairs["time"]; ok {
+					timeStr += "T" + t
+				}
+				if _, err := time.Parse(time.RFC3339, timeStr); err == nil {
+					e.Ts = &timeStr
+				} else {
+					e.Ts = &timeStr
+				}
+			}
+			if v, ok := kvPairs["devname"]; ok {
+				e.Host = v
+			} else if v, ok := kvPairs["hostname"]; ok {
+				e.Host = v
+			}
+			if v, ok := kvPairs["type"]; ok {
+				e.App = v
+			} else if v, ok := kvPairs["logid"]; ok {
+				e.App = v
+			}
+			e.Message = rest
+			e.Structured = kvPairsToInterface(kvPairs)
+			return e
+		}
+	}
+
+	// ── last resort: try tag[pid] or tag: anywhere in the first 200 chars ──
+	if e.App == "" && len(raw) > 0 {
+		searchLimit := 200
+		if searchLimit > len(raw) {
+			searchLimit = len(raw)
+		}
+		haystack := raw[:searchLimit]
+		// try tag[pid]: or tag: first
+		if tm := tagRe.FindStringSubmatch(haystack); tm != nil {
+			e.App = tm[1]
+			e.Procid = tm[2]
+			e.Message = strings.TrimSpace(tm[3])
+			return e
+		}
+		// try tag[pid] without colon (skip past "):" or ":" after it)
+		if tm := tagNoColonRe.FindStringSubmatch(haystack); tm != nil {
+			e.App = tm[1]
+			e.Procid = tm[2]
+			idx := strings.Index(haystack, tm[0])
+			after := haystack[idx+len(tm[0]):]
+			after = strings.TrimLeft(after, ": ")
+			e.Message = strings.TrimSpace(after)
+			return e
+		}
+		// try tag: (no pid)
+		if tm := tagColonRe.FindStringSubmatch(haystack); tm != nil {
+			e.App = tm[1]
+			idx := strings.Index(haystack, tm[0])
+			e.Message = strings.TrimSpace(haystack[idx+len(tm[0]):])
+			return e
+		}
+	}
+
 	return e
+}
+
+// leodidoToEntry maps a leodido/go-syslog message onto logEntry, preserving
+// the legacy parser's field semantics exactly. Returns false when the mapped
+// entry would be structurally invalid, sending the raw line to the fallback.
+func leodidoToEntry(msg syslog.Message, raw, srcIP string) (logEntry, bool) {
+	e := logEntry{
+		ReceivedAt: float64(time.Now().UnixNano()) / 1e9,
+		Host:       srcIP,
+		App:        "",
+		Procid:     "",
+		Msgid:      "",
+		Facility:   1,
+		Severity:   6,
+		Message:    raw,
+		Raw:        raw,
+	}
+	switch m := msg.(type) {
+	case *rfc5424.SyslogMessage:
+		// Legacy chain only claims <PRI>VERSION messages with VERSION == 1;
+		// anything else (relay-stripped, other versions) belongs to stage 2.
+		if m.Version != 1 || m.Priority == nil {
+			return e, false
+		}
+		e.Facility, e.Severity = int(*m.Priority)/8, int(*m.Priority)%8
+		if m.Timestamp != nil {
+			ts := formatRFC3339Ts(m.Timestamp)
+			e.Ts = &ts
+		}
+		if m.Hostname != nil && *m.Hostname != "" {
+			e.Host = *m.Hostname
+		}
+		if m.Appname != nil {
+			e.App = *m.Appname
+		}
+		if m.ProcID != nil {
+			e.Procid = *m.ProcID
+		}
+		if m.MsgID != nil {
+			e.Msgid = *m.MsgID
+		}
+		if m.StructuredData != nil && len(*m.StructuredData) > 0 {
+			sd := make(map[string]interface{}, len(*m.StructuredData))
+			for id, params := range *m.StructuredData {
+				sd[id] = params
+			}
+			e.Structured = sd
+		}
+		e.Message = cleanSyslogMessage(derefStr(m.Message))
+		return e, true
+	case *rfc3164.SyslogMessage:
+		if m.Priority == nil || m.Timestamp == nil {
+			return e, false
+		}
+		e.Facility, e.Severity = int(*m.Priority)/8, int(*m.Priority)%8
+		ts := formatBSDTs(m.Timestamp)
+		e.Ts = &ts
+		if m.Hostname != nil && *m.Hostname != "" {
+			e.Host = *m.Hostname
+		}
+		if m.Appname != nil {
+			// Cisco IOS mnemonics arrive tagged with a leading '%';
+			// the legacy parser stores them without it.
+			e.App = strings.TrimPrefix(*m.Appname, "%")
+		}
+		if m.ProcID != nil {
+			e.Procid = *m.ProcID
+		}
+		e.Message = cleanSyslogMessage(derefStr(m.Message))
+		// Cisco IOS <PRI>:TIMESTAMP HOST: %MNEMONIC: msg — leodido's grammar
+		// requires a space after HOSTNAME, so "HOST:" is consumed as the tag
+		// and the mnemonic-bearing message stays intact. The legacy chain
+		// treats it as the host; re-apply that split.
+		if m.Hostname == nil && m.Appname != nil && strings.HasPrefix(e.Message, "%") && isCiscoColonPRI(raw) {
+			e.Host = *m.Appname
+			if mnEnd := strings.Index(e.Message, ": "); mnEnd > 0 {
+				e.App = strings.TrimPrefix(e.Message[:mnEnd], "%")
+				e.Message = e.Message[mnEnd+2:]
+			} else {
+				e.App = strings.TrimPrefix(e.Message, "%")
+			}
+		}
+		return e, true
+	}
+	return e, false
+}
+
+// isCiscoColonPRI reports whether raw is the Cisco IOS colon-prefixed form
+// <PRI>:TIMESTAMP ... (colon directly after the closing angle bracket).
+func isCiscoColonPRI(raw string) bool {
+	i := strings.IndexByte(raw, '>')
+	return i >= 0 && i+1 < len(raw) && raw[i+1] == ':'
+}
+
+func derefStr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+// cleanSyslogMessage matches the legacy parseSD message handling: trim
+// surrounding whitespace, then strip a leading UTF-8 BOM (RFC 5424 §6.4).
+func cleanSyslogMessage(s string) string {
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "\ufeff") {
+		s = s[len("\ufeff"):]
+	}
+	return s
+}
+
+// formatRFC3339Ts renders a parsed RFC 5424 timestamp the way the legacy
+// string-based path did: keep fractional seconds, normalize any UTC offset
+// to ±HH:MM, and render a zero offset as "+00:00" (never "Z").
+func formatRFC3339Ts(t *time.Time) string {
+	base := t.Format("2006-01-02T15:04:05.999999999")
+	_, off := t.Zone()
+	if off == 0 {
+		return base + "+00:00"
+	}
+	sign := "+"
+	if off < 0 {
+		sign = "-"
+		off = -off
+	}
+	return fmt.Sprintf("%s%s%02d:%02d", base, sign, off/3600, (off%3600)/60)
+}
+
+// formatBSDTs renders an RFC 3164 timestamp with the current year fixed by
+// the machine (rfc3164.CurrentYear) in the legacy parse3164Ts shape:
+// YYYY-MM-DDTHH:MM:SS[.frac]+00:00 in UTC.
+func formatBSDTs(t *time.Time) string {
+	return t.UTC().Format("2006-01-02T15:04:05.999999999") + "+00:00"
 }
 
 func parseSD(rest string) (map[string]interface{}, string) {
 	rest = strings.TrimSpace(rest)
-	if rest == "-" || rest == "" {
+	if rest == "" {
 		return nil, rest
 	}
+	if strings.HasPrefix(rest, "-") {
+		msg := strings.TrimSpace(rest[1:])
+		if strings.HasPrefix(msg, "\ufeff") {
+			msg = msg[len("\ufeff"):]
+		}
+		return nil, msg
+	}
 	if !strings.HasPrefix(rest, "[") {
+		// strip UTF-8 BOM if present before SD content
+		if strings.HasPrefix(rest, "\ufeff") {
+			rest = rest[len("\ufeff"):]
+		}
 		return nil, rest
 	}
 
@@ -339,6 +760,10 @@ func parseSD(rest string) (map[string]interface{}, string) {
 		i = j
 	}
 	msg := strings.TrimSpace(rest[i:])
+	// RFC 5424 allows a UTF-8 BOM before MSG
+	if strings.HasPrefix(msg, "\ufeff") {
+		msg = msg[len("\ufeff"):]
+	}
 	return sd, msg
 }
 
@@ -365,12 +790,73 @@ func parse3164Ts(ts string) string {
 
 func detectJSON(e *logEntry) {
 	msg := strings.TrimSpace(e.Message)
-	if len(msg) > 2 && msg[0] == '{' && msg[len(msg)-1] == '}' && e.Structured == nil {
-		var obj map[string]interface{}
-		if json.Unmarshal([]byte(msg), &obj) == nil {
-			e.Structured = map[string]interface{}{"json": obj}
+	if len(msg) < 3 || len(msg) > 10000 || e.Structured != nil {
+		return
+	}
+	// Fast structural check before expensive json.Unmarshal
+	if msg[0] != '{' || msg[len(msg)-1] != '}' {
+		return
+	}
+	// Quick bracket balance check (avoids unmarshal on obviously malformed input)
+	depth := 0
+	for i := 1; i < len(msg)-1; i++ {
+		switch msg[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth < 0 {
+				return
+			}
 		}
 	}
+	if depth != 0 {
+		return
+	}
+	var obj map[string]interface{}
+	if json.Unmarshal([]byte(msg), &obj) == nil {
+		e.Structured = map[string]interface{}{"json": obj}
+	}
+}
+
+func parseKeyValue(s string) map[string]string {
+	kv := make(map[string]string)
+	s = strings.TrimSpace(s)
+	for len(s) > 0 {
+		eq := strings.Index(s, "=")
+		if eq < 0 {
+			break
+		}
+		key := strings.TrimSpace(s[:eq])
+		s = s[eq+1:]
+		if len(s) > 0 && s[0] == '"' {
+			s = s[1:]
+			end := strings.Index(s, `"`)
+			if end < 0 {
+				kv[key] = s
+				break
+			}
+			kv[key] = s[:end]
+			s = strings.TrimSpace(s[end+1:])
+		} else {
+			sp := strings.IndexAny(s, " \t")
+			if sp < 0 {
+				kv[key] = s
+				break
+			}
+			kv[key] = s[:sp]
+			s = strings.TrimSpace(s[sp:])
+		}
+	}
+	return kv
+}
+
+func kvPairsToInterface(kv map[string]string) map[string]interface{} {
+	m := make(map[string]interface{}, len(kv))
+	for k, v := range kv {
+		m[k] = v
+	}
+	return m
 }
 
 // ── broadcaster ──
@@ -415,15 +901,47 @@ func (b *Broadcaster) Publish(kind string, data interface{}) {
 	b.mu.RUnlock()
 }
 
+func (b *Broadcaster) PublishBatch(kind string, items []logEntry) {
+	if len(items) == 0 {
+		return
+	}
+	b.mu.RLock()
+	for ch := range b.subs {
+		select {
+		case ch <- bcastMsg{Kind: kind, Data: items}:
+		default:
+		}
+	}
+	b.mu.RUnlock()
+}
+
+func (b *Broadcaster) HasSubscribers() bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return len(b.subs) > 0
+}
+
 // ── database ──
 
+// logStreamFields are the indexed stream fields (host+app); every other
+// column is stored as a regular field inside the same logstorage partition.
+var logStreamFields = []string{"host", "app"}
+
 type Database struct {
-	pool    *pgxpool.Pool
+	storage *logstorage.Storage
+	meta    *MetaStore
+	tenant  logstorage.TenantID
 	cfg     config
+
+	nextID int64 // monotonic log id, seeded from UnixMicro() at startup (micro keeps ids within JS float64 exact range; ns ids collide there)
+
 	dropped int64
 	queue   chan interface{}
 
-	broadcast func(string, interface{})
+	alertChan chan []alertRow2
+
+	broadcast   func(string, interface{})
+	broadcaster *Broadcaster
 
 	rulesMu    sync.RWMutex
 	rulesCache []rule
@@ -433,81 +951,281 @@ type Database struct {
 	allowNetworks []net.IPNet
 	allowCache    sync.Map
 	rejected      int64
+
+	sevFilterMu    sync.RWMutex
+	sevFilterCache map[string]map[int]bool
+
+	eventQueue chan eventRow
+
+	// online backup coordination: ingestMu blocks intake briefly while the
+	// writer queue drains (backup step 1); writeInFlight counts batches
+	// dequeued but not yet persisted, so "queue empty && inFlight == 0"
+	// means every accepted row is already in storage. backupRunning is the
+	// busy flag — ingestMu itself must not be used for that (TryLock would
+	// spuriously fail on any in-flight Ingest RLock).
+	ingestMu      sync.RWMutex
+	writeInFlight int64
+	backupRunning atomic.Bool
+
+	// shutdown coordination: stopCh signals background loops, the wait groups
+	// make Close wait for every goroutine that may still touch storage/meta.
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	loopsWG  sync.WaitGroup
+	bgWG     sync.WaitGroup
+	writerWG sync.WaitGroup
+}
+
+type eventRow struct {
+	ts      float64
+	source  string
+	level   string
+	message string
 }
 
 type rule struct {
-	ID           int
-	Name         string
-	Enabled      bool
-	Pattern      string
-	IsRegex      bool
-	MaxSeverity  int
-	Host         string
-	App          string
-	CreatedAt    float64
-	compiledRe   *regexp.Regexp
+	ID          int
+	Name        string
+	Enabled     int
+	Pattern     string
+	IsRegex     int
+	MaxSeverity int
+	Host        string
+	App         string
+	CreatedAt   float64
+	compiledRe  *regexp.Regexp
 }
 
-func NewDatabase(cfg config, broadcast func(string, interface{})) (*Database, error) {
-	dsn := fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=disable",
-		cfg.DBUser, cfg.DBPassword, cfg.DBHost, cfg.DBPort, cfg.DBName)
-
-	poolCfg, err := pgxpool.ParseConfig(dsn)
+func NewDatabase(cfg config, bCast *Broadcaster) (*Database, error) {
+	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
+		return nil, fmt.Errorf("data dir: %w", err)
+	}
+	meta, err := OpenMetaStore(filepath.Join(cfg.DataDir, "meta.db"))
 	if err != nil {
-		return nil, fmt.Errorf("parse dsn: %w", err)
+		return nil, err
 	}
-	poolCfg.MinConns = 2
-	poolCfg.MaxConns = 20
 
-	ctx := context.Background()
-	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+	if v, err := strconv.Atoi(meta.GetSetting("retention_days", "")); err == nil && v > 0 {
+		cfg.RetentionDays = v
+	}
+
+	stor, err := openStorage(filepath.Join(cfg.DataDir, "logstorage"), &logstorage.StorageConfig{
+		// Retention is enforced by our own override-aware purge loop (delete
+		// tasks), so the uniform storage-level retention is effectively off.
+		Retention:     100 * 365 * 24 * time.Hour,
+		FlushInterval: time.Second,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("connect pool: %w", err)
+		meta.Close()
+		return nil, err
 	}
 
-	if err := pool.Ping(ctx); err != nil {
-		return nil, fmt.Errorf("ping: %w", err)
-	}
-
-	if _, err := pool.Exec(ctx, SCHEMA); err != nil {
-		return nil, fmt.Errorf("schema: %w", err)
+	tid, err := logstorage.ParseTenantID("0:0")
+	if err != nil {
+		stor.MustClose()
+		meta.Close()
+		return nil, fmt.Errorf("tenant id: %w", err)
 	}
 
 	db := &Database{
-		pool:      pool,
-		cfg:       cfg,
-		queue:     make(chan interface{}, 200_000),
-		broadcast: broadcast,
+		storage:     stor,
+		meta:        meta,
+		tenant:      tid,
+		cfg:         cfg,
+		nextID:      time.Now().UnixMicro(),
+		queue:       make(chan interface{}, 1_000_000),
+		alertChan:   make(chan []alertRow2, 50_000),
+		broadcast:   bCast.Publish,
+		broadcaster: bCast,
+		eventQueue:  make(chan eventRow, 5000),
 	}
+	db.loadAllowCIDRs()
+	db.loadSevFilters()
+	_ = db.reloadRules(context.Background())
 
-	// load settings
-	var retStr string
-	pool.QueryRow(ctx, "SELECT value FROM settings WHERE key='retention_days'").Scan(&retStr)
-	if retStr != "" {
-		if v, err := strconv.Atoi(retStr); err == nil {
-			cfg.RetentionDays = v
-		}
-	}
-	db.cfg = cfg
-
-	go db.writerLoop()
-	go db.retentionLoop()
+	db.stopCh = make(chan struct{})
+	db.loopsWG.Add(3)
+	go func() { defer db.loopsWG.Done(); db.alertWorker() }()
+	go func() { defer db.loopsWG.Done(); db.retentionLoop() }()
+	go func() { defer db.loopsWG.Done(); db.eventDrainLoop() }()
 
 	return db, nil
 }
 
+// openStorage converts MustOpenStorage panics into errors.
+func openStorage(path string, scfg *logstorage.StorageConfig) (s *logstorage.Storage, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("open storage: %v", r)
+		}
+	}()
+	return logstorage.MustOpenStorage(path, scfg), nil
+}
+
 func (db *Database) Close() {
-	db.pool.Close()
+	// Stop background loops first, then wait for every goroutine that queries
+	// storage (rebuild, purge, writers) before closing it: Storage.MustClose
+	// races with in-flight RunQuery/PutLogRows.
+	db.stopOnce.Do(func() { close(db.stopCh) })
+
+	// Watchdog: if a phase stalls, say exactly where — a silent hang here
+	// previously burned the entire docker stop grace period.
+	var phase int32 // atomic: 1=loops 2=bg 3=writers 4=storage 5=meta
+	watchdog := make(chan struct{})
+	go func() {
+		select {
+		case <-watchdog:
+		case <-time.After(8 * time.Second):
+			log.Printf("shutdown watchdog: Close stuck at phase %d for 8s (1=loops 2=bg 3=writers 4=storage 5=meta)",
+				atomic.LoadInt32(&phase))
+		}
+	}()
+
+	t0 := time.Now()
+	atomic.StoreInt32(&phase, 1)
+	db.loopsWG.Wait()
+	atomic.StoreInt32(&phase, 2)
+	db.bgWG.Wait()
+	atomic.StoreInt32(&phase, 3)
+	db.writerWG.Wait()
+	atomic.StoreInt32(&phase, 4)
+	db.storage.MustClose()
+	atomic.StoreInt32(&phase, 5)
+	_ = db.meta.Close()
+	close(watchdog)
+	if d := time.Since(t0); d > time.Second {
+		log.Printf("storage closed in %s", d.Round(time.Millisecond))
+	}
+}
+
+func (db *Database) loadAllowCIDRs() {
+	cidrs := db.meta.GetSetting("allow_cidrs", "")
+	var nets []net.IPNet
+	for _, part := range strings.Split(cidrs, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		_, ipNet, err := net.ParseCIDR(part)
+		if err != nil {
+			continue
+		}
+		nets = append(nets, *ipNet)
+	}
+	db.allowNetworks = nets
+	db.allowCache = sync.Map{}
+}
+
+func (db *Database) ipAllowed(ip string) bool {
+	if len(db.allowNetworks) == 0 {
+		return true
+	}
+	if v, ok := db.allowCache.Load(ip); ok {
+		return v.(bool)
+	}
+	parsed := net.ParseIP(ip)
+	if parsed == nil {
+		return true
+	}
+	for _, n := range db.allowNetworks {
+		if n.Contains(parsed) {
+			db.allowCache.Store(ip, true)
+			return true
+		}
+	}
+	db.allowCache.Store(ip, false)
+	atomic.AddInt64(&db.rejected, 1)
+	return false
+}
+
+func (db *Database) loadSevFilters() {
+	db.sevFilterMu.Lock()
+	db.sevFilterCache = db.meta.SevFilterAll()
+	db.sevFilterMu.Unlock()
+}
+
+func (db *Database) shouldDrop(host string, severity int) bool {
+	db.sevFilterMu.RLock()
+	s, ok := db.sevFilterCache[host]
+	db.sevFilterMu.RUnlock()
+	if !ok {
+		return false
+	}
+	return s[severity]
+}
+
+func (db *Database) LogEvent(source, level, message string) {
+	ts := float64(time.Now().UnixNano()) / 1e9
+	msg := message
+	if len(msg) > 2000 {
+		msg = msg[:2000]
+	}
+	select {
+	case db.eventQueue <- eventRow{ts: ts, source: source, level: level, message: msg}:
+	default:
+	}
+}
+
+func (db *Database) eventDrainLoop() {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-db.stopCh:
+			return
+		case <-ticker.C:
+		drain:
+			for {
+				select {
+				case ev := <-db.eventQueue:
+					if err := db.meta.EventsAdd(ev); err != nil {
+						log.Printf("event drain: %v", err)
+					}
+				default:
+					break drain
+				}
+			}
+		}
+	}
 }
 
 func (db *Database) Ingest(raw []byte, proto, srcIP string) {
+	// Held for the whole accept so an online backup can gate intake: the
+	// lock is taken before anything is "accepted", so a row is either in
+	// the queue before backup's drain (included in the backup) or lands
+	// after quiesce (live only — backup RPO is the quiesce point).
+	db.ingestMu.RLock()
+	defer db.ingestMu.RUnlock()
+	if !db.ipAllowed(srcIP) {
+		return
+	}
+	// Fast reject when writers are hopelessly behind: do NOT pay the parse
+	// cost for messages that only end up dropped — under sustained
+	// overdrive, parsing every doomed message wastes the CPU that the
+	// writers need, collapsing total throughput (observed: 360k/s stored
+	// while dropping, vs 1.05M/s at capacity).
+	if len(db.queue) >= cap(db.queue) {
+		db.dropFull()
+		return
+	}
 	entry := parseSyslog(string(raw), srcIP)
 	entry.Proto = proto
 	entry.SrcIP = srcIP
+	if db.shouldDrop(entry.Host, entry.Severity) {
+		return
+	}
 	select {
 	case db.queue <- entry:
 	default:
-		atomic.AddInt64(&db.dropped, 1)
+		db.dropFull()
+	}
+}
+
+// dropFull records a queue-full drop, rate-limited to one log/event per 1000.
+func (db *Database) dropFull() {
+	if n := atomic.AddInt64(&db.dropped, 1); n%1000 == 0 {
+		log.Printf("queue full: %d messages dropped (queue=%d)", n, cap(db.queue))
+		db.LogEvent("ingest", "warning", fmt.Sprintf("queue full: %d messages dropped", n))
 	}
 }
 
@@ -516,249 +1234,283 @@ func (db *Database) QueueLen() int  { return len(db.queue) }
 
 // ── writer ──
 
-func (db *Database) writerLoop() {
-	ctx := context.Background()
+const NUM_WRITERS = 4
+const BATCH_SIZE = 10000
+
+func (db *Database) writerLoop(ctx context.Context) {
+	for i := 0; i < NUM_WRITERS; i++ {
+		db.writerWG.Add(1)
+		go func(id int) {
+			defer db.writerWG.Done()
+			db.writerWorker(id, ctx)
+		}(i)
+	}
+}
+
+func (db *Database) writerWorker(id int, ctx context.Context) {
+	var stats struct {
+		drainTime float64
+		writeTime float64
+		total     int
+	}
 	for {
-		batch := make([]interface{}, 0, 20000)
-		// block until at least one entry
+		// Wait for first message with short timeout
 		select {
+		case <-ctx.Done():
+			// Drain remaining queue entries before exiting
+			db.drainQueue(id)
+			return
 		case e := <-db.queue:
-			batch = append(batch, e)
-		case <-time.After(200 * time.Millisecond):
-			continue
-		}
-		// drain more
-		for len(batch) < 20000 {
-			select {
-			case e := <-db.queue:
-				batch = append(batch, e)
-			default:
-				goto done
-			}
-		}
-	done:
-		entries := make([]logEntry, 0, len(batch))
-		for _, item := range batch {
-			switch v := item.(type) {
-			case logEntry:
+			if v, ok := e.(logEntry); ok {
+				// count the batch from first dequeue to write-complete so a
+				// backup's drain check ("queue==0 && inFlight==0") cannot
+				// observe a dequeued-but-unwritten row
+				atomic.AddInt64(&db.writeInFlight, 1)
 				detectJSON(&v)
-				entries = append(entries, v)
+				// Right-size initial batch
+				qLen := len(db.queue)
+				batchCap := 1024
+				if qLen > batchCap {
+					batchCap = qLen
+				}
+				if batchCap > BATCH_SIZE {
+					batchCap = BATCH_SIZE
+				}
+				batch := make([]logEntry, 0, batchCap)
+				batch = append(batch, v)
+
+			drain:
+				for len(batch) < BATCH_SIZE {
+					select {
+					case <-ctx.Done():
+						break drain
+					case e := <-db.queue:
+						if v, ok := e.(logEntry); ok {
+							detectJSON(&v)
+							batch = append(batch, v)
+						}
+					default:
+						break drain
+					}
+				}
+				if len(batch) == 0 {
+					continue
+				}
+				t0 := time.Now()
+				wrote := false
+				for attempt := 0; attempt < 5; attempt++ {
+					if db.writeBatch(ctx, batch) {
+						wrote = true
+						break
+					}
+					time.Sleep(time.Duration(50*(attempt+1)) * time.Millisecond)
+				}
+				elapsed := time.Since(t0).Seconds()
+				if !wrote {
+					// Per-message fallback: try writing each entry individually
+					log.Printf("writer[%d]: batch of %d failed, trying per-message fallback", id, len(batch))
+					db.writeBatchIndividually(ctx, batch)
+				}
+				atomic.AddInt64(&db.writeInFlight, -1)
+				stats.writeTime += elapsed
+				stats.total += len(batch)
+				if stats.total >= 50000 {
+					log.Printf("writer[%d]: %d msgs  write=%.3fs  rate=%.0f/s",
+						id, stats.total, stats.writeTime,
+						float64(stats.total)/(stats.writeTime+0.001))
+					stats = struct {
+						drainTime float64
+						writeTime float64
+						total     int
+					}{}
+				}
 			}
-		}
-		if len(entries) == 0 {
+		case <-time.After(100 * time.Millisecond):
 			continue
-		}
-		for attempt := 0; attempt < 5; attempt++ {
-			if db.writeBatch(ctx, entries) {
-				break
-			}
-			time.Sleep(time.Duration(100*(attempt+1)) * time.Millisecond)
 		}
 	}
 }
 
-func (db *Database) writeBatch(ctx context.Context, entries []logEntry) bool {
-	conn, err := db.pool.Acquire(ctx)
-	if err != nil {
-		log.Printf("acquire: %v", err)
-		return false
-	}
-	defer conn.Release()
-
-	tx, err := conn.Begin(ctx)
-	if err != nil {
-		log.Printf("begin: %v", err)
-		return false
-	}
-	defer tx.Rollback(ctx)
-
-	// COPY into logs
-	rows := make([][]interface{}, 0, len(entries))
-	for _, e := range entries {
-		fields := []interface{}{
-			e.ReceivedAt,
-			strPtrVal(e.Ts),
-			e.Host,
-			e.App,
-			e.Procid,
-			e.Msgid,
-			int16(e.Facility),
-			int16(e.Severity),
-			e.Proto,
-			e.SrcIP,
-			sanitizeTabNewline(e.Message),
-			sanitizeTabNewline(e.Raw),
-			nil,
-		}
-		if e.Structured != nil {
-			if b, err := json.Marshal(e.Structured); err == nil {
-				fields[12] = string(b)
+// drainQueue drains all remaining entries from the queue and writes them to the database.
+func (db *Database) drainQueue(id int) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var batch []logEntry
+	timeout := time.After(5 * time.Second)
+drain:
+	for {
+		select {
+		case e := <-db.queue:
+			if v, ok := e.(logEntry); ok {
+				batch = append(batch, v)
 			}
+			if len(batch) >= BATCH_SIZE {
+				if !db.writeBatch(ctx, batch) {
+					db.writeBatchIndividually(ctx, batch)
+				}
+				batch = batch[:0]
+			}
+		case <-timeout:
+			break drain
+		default:
+			break drain
 		}
-		rows = append(rows, fields)
 	}
-
-	_, err = tx.Conn().CopyFrom(ctx,
-		pgx.Identifier{"logs"},
-		[]string{"received_at", "ts", "host", "app", "procid", "msgid",
-			"facility", "severity", "proto", "src_ip", "message", "raw", "structured"},
-		pgx.CopyFromRows(rows),
-	)
-	if err != nil {
-		log.Printf("copy: %v", err)
-		return false
+	if len(batch) > 0 {
+		if !db.writeBatch(ctx, batch) {
+			db.writeBatchIndividually(ctx, batch)
+		}
 	}
+	log.Printf("writer[%d]: drain complete", id)
+}
 
-	// get first id
-	var lastID int64
-	err = tx.QueryRow(ctx, "SELECT currval(pg_get_serial_sequence('logs','id'))").Scan(&lastID)
-	if err != nil {
-		log.Printf("currval: %v", err)
-		return false
+// writeBatchIndividually writes each entry one at a time as a fallback when batch writes fail.
+func (db *Database) writeBatchIndividually(ctx context.Context, entries []logEntry) {
+	for _, e := range entries {
+		for attempt := 0; attempt < 3; attempt++ {
+			if db.writeBatch(ctx, []logEntry{e}) {
+				break
+			}
+			time.Sleep(time.Duration(50*(attempt+1)) * time.Millisecond)
+		}
 	}
-	firstID := lastID - int64(len(entries)) + 1
-	for i := range entries {
-		entries[i].ID = firstID + int64(i)
+}
+
+// writeBatch stores entries into logstorage and fans out side effects
+// (broadcast, forwarder, alerts, counters). Returns false if the storage
+// rejected the batch so the caller can retry entries individually.
+func (db *Database) writeBatch(ctx context.Context, entries []logEntry) (ok bool) {
+	if len(entries) == 0 {
+		return true
 	}
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("write batch: %v", r)
+			ok = false
+		}
+	}()
 
-	// aggregates
-	agg := make(map[[3]interface{}]*[9]int)
-	hosts := make(map[string]*[3]interface{})
-
-	db.rulesMu.RLock()
-	rules := db.rulesCache
-	db.rulesMu.RUnlock()
-
-	var alertRows [][]interface{}
+	lr := logstorage.GetLogRows(logStreamFields, nil, nil, nil, "")
+	defer logstorage.PutLogRows(lr)
 
 	for i := range entries {
 		e := &entries[i]
-		bucket := math.Floor(e.ReceivedAt/60) * 60
-		key := [3]interface{}{bucket, e.Host, e.App}
-		if a, ok := agg[key]; ok {
-			sev := e.Severity
-			if sev < 0 {
-				sev = 0
-			} else if sev > 7 {
-				sev = 7
-			}
-			a[sev]++
-			a[8]++
-		} else {
-			a := &[9]int{}
-			sev := e.Severity
-			if sev < 0 {
-				sev = 0
-			} else if sev > 7 {
-				sev = 7
-			}
-			a[sev] = 1
-			a[8] = 1
-			agg[key] = a
+		e.ID = atomic.AddInt64(&db.nextID, 1)
+		fields := []logstorage.Field{
+			{Name: "host", Value: e.Host},
+			{Name: "app", Value: e.App},
+			{Name: "_msg", Value: sanitizeTabNewline(e.Message)},
+			{Name: "severity", Value: strconv.Itoa(e.Severity)},
+			{Name: "facility", Value: strconv.Itoa(e.Facility)},
+			{Name: "procid", Value: e.Procid},
+			{Name: "msgid", Value: e.Msgid},
+			{Name: "proto", Value: e.Proto},
+			{Name: "src_ip", Value: e.SrcIP},
+			{Name: "ts", Value: tsString(e.Ts)},
+			{Name: "structured", Value: structuredString(e.Structured)},
+			{Name: "id", Value: strconv.FormatInt(e.ID, 10)},
+			{Name: "received_at", Value: strconv.FormatFloat(e.ReceivedAt, 'f', -1, 64)},
 		}
+		lr.MustAdd(db.tenant, int64(e.ReceivedAt*1e9), fields, len(logStreamFields))
+	}
+	db.storage.MustAddRows(lr)
 
-		h, ok := hosts[e.Host]
-		if !ok {
-			h = &[3]interface{}{0, 0.0, 7}
-			hosts[e.Host] = h
-		}
-		h[0] = h[0].(int) + 1
-		ts := e.ReceivedAt
-		if ts > h[1].(float64) {
-			h[1] = ts
-		}
-		if e.Severity < h[2].(int) {
-			h[2] = e.Severity
-		}
+	// broadcast
+	if db.broadcaster != nil {
+		db.broadcaster.PublishBatch("log", entries)
+	}
 
+	// forward to relay
+	if db.forwarder != nil {
+		for i := range entries {
+			db.forwarder.Feed(&entries[i])
+		}
+	}
+
+	// async alert evaluation, then the durable total_logs counter
+	db.computeAlerts(entries)
+	if err := db.meta.IncCounter("total_logs", int64(len(entries))); err != nil {
+		log.Printf("total_logs counter: %v", err)
+	}
+
+	return true
+}
+
+// tsString renders an optional timestamp field for storage.
+func tsString(s *string) string {
+	if s == nil {
+		return ""
+	}
+	v := strings.ReplaceAll(*s, "\t", " ")
+	return strings.ReplaceAll(v, "\n", " ")
+}
+
+// structuredString renders structured JSON for storage (empty when absent).
+func structuredString(m map[string]interface{}) string {
+	if m == nil {
+		return ""
+	}
+	if b, err := json.Marshal(m); err == nil {
+		return string(b)
+	}
+	return ""
+}
+
+func (db *Database) computeAlerts(entries []logEntry) {
+	db.rulesMu.RLock()
+	rules := db.rulesCache
+	db.rulesMu.RUnlock()
+	if len(rules) == 0 {
+		return
+	}
+
+	var out []alertRow2
+	for i := range entries {
+		e := &entries[i]
 		for _, r := range rules {
 			if ruleMatches(r, e) {
-				alertRows = append(alertRows, []interface{}{
-					r.ID, r.Name, e.ID, e.Host, e.Severity,
-					truncate(e.Message, 500), e.ReceivedAt,
+				out = append(out, alertRow2{
+					RuleID:    r.ID,
+					RuleName:  r.Name,
+					Host:      e.Host,
+					Severity:  e.Severity,
+					Message:   truncate(e.Message, 500),
+					CreatedAt: e.ReceivedAt,
 				})
 			}
 		}
 	}
+	if len(out) == 0 {
+		return
+	}
+	select {
+	case db.alertChan <- out:
+	default:
+		log.Printf("alert channel full, dropping alert batch")
+	}
+}
 
-	// insert aggregates
-	for key, c := range agg {
-		bucket := key[0].(float64)
-		host := key[1].(string)
-		app := key[2].(string)
-		_, err = tx.Exec(ctx,
-			`INSERT INTO agg_minute (bucket,host,app,c0,c1,c2,c3,c4,c5,c6,c7,n)
-			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-			 ON CONFLICT (bucket,host,app) DO UPDATE SET
-			 c0=agg_minute.c0+excluded.c0, c1=agg_minute.c1+excluded.c1,
-			 c2=agg_minute.c2+excluded.c2, c3=agg_minute.c3+excluded.c3,
-			 c4=agg_minute.c4+excluded.c4, c5=agg_minute.c5+excluded.c5,
-			 c6=agg_minute.c6+excluded.c6, c7=agg_minute.c7+excluded.c7,
-			 n=agg_minute.n+excluded.n`,
-			bucket, host, app, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8])
-		if err != nil {
-			log.Printf("agg_minute: %v", err)
-			return false
+func (db *Database) alertWorker() {
+	for {
+		var batch []alertRow2
+		select {
+		case <-db.stopCh:
+			return
+		case batch = <-db.alertChan:
 		}
-	}
-
-	for host, vals := range hosts {
-		_, err = tx.Exec(ctx,
-			`INSERT INTO agg_host (host,n,last_seen,worst) VALUES ($1,$2,$3,$4)
-			 ON CONFLICT (host) DO UPDATE SET
-			 n=agg_host.n+excluded.n,
-			 last_seen=GREATEST(agg_host.last_seen,excluded.last_seen),
-			 worst=LEAST(agg_host.worst,excluded.worst)`,
-			host, vals[0], vals[1], vals[2])
-		if err != nil {
-			log.Printf("agg_host: %v", err)
-			return false
+		if err := db.meta.AlertsAdd(batch); err != nil {
+			log.Printf("alerts add: %v", err)
+			continue
 		}
-	}
-
-	// counters
-	_, err = tx.Exec(ctx,
-		`INSERT INTO counters (key,value) VALUES ('total_logs',$1)
-		 ON CONFLICT (key) DO UPDATE SET value=counters.value+excluded.value`,
-		len(entries))
-	if err != nil {
-		log.Printf("counter: %v", err)
-		return false
-	}
-
-	// alerts
-	if len(alertRows) > 0 {
-		for _, row := range alertRows {
-			_, err = tx.Exec(ctx,
-				`INSERT INTO alerts (rule_id,rule_name,log_id,host,severity,message,created_at)
-				 VALUES ($1,$2,$3,$4,$5,$6,$7)`, row...)
-			if err != nil {
-				log.Printf("alert insert: %v", err)
+		if db.broadcast != nil {
+			for _, a := range batch {
+				db.broadcast("alert", map[string]interface{}{
+					"rule": a.RuleName, "log_id": a.LogID, "host": a.Host,
+					"severity": a.Severity, "message": a.Message, "created_at": a.CreatedAt,
+				})
 			}
 		}
 	}
-
-	if err := tx.Commit(ctx); err != nil {
-		log.Printf("commit: %v", err)
-		return false
-	}
-
-	// broadcast
-	if db.broadcast != nil {
-		db.broadcast("log", entries)
-	}
-
-	// alerts broadcast
-	if len(alertRows) > 0 && db.broadcast != nil {
-		for _, row := range alertRows {
-			db.broadcast("alert", map[string]interface{}{
-				"rule": row[1], "log_id": row[2], "host": row[3],
-				"severity": row[4], "message": row[5], "created_at": row[6],
-			})
-		}
-	}
-
-	return true
 }
 
 func ruleMatches(r rule, e *logEntry) bool {
@@ -810,48 +1562,384 @@ func truncate(s string, n int) string {
 func (db *Database) retentionLoop() {
 	ticker := time.NewTicker(10 * time.Minute)
 	defer ticker.Stop()
-	for range ticker.C {
-		db.purge()
+	for {
+		select {
+		case <-db.stopCh:
+			return
+		case <-ticker.C:
+			db.purge()
+		}
 	}
 }
 
+// lqlQuote wraps s as a LogsQL quoted term.
+func lqlQuote(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	return `"` + s + `"`
+}
+
+// purge schedules logstorage delete tasks that honor the legacy retention
+// semantics: a global cutoff whose hosts/severities with their own override
+// are excluded, then one task per override tier, then alert pruning.
 func (db *Database) purge() {
 	ctx := context.Background()
-	now := time.Now().Unix()
-	cutoff := float64(now - int64(db.cfg.RetentionDays)*86400)
-	_, err := db.pool.Exec(ctx, "DELETE FROM logs WHERE received_at < $1", cutoff)
-	if err != nil {
-		log.Printf("purge logs: %v", err)
+	now := float64(time.Now().Unix())
+	retentionDays := db.cfg.RetentionDays
+	if v, err := strconv.Atoi(db.meta.GetSetting("retention_days", "")); err == nil && v > 0 {
+		retentionDays = v
 	}
-	_, _ = db.pool.Exec(ctx, "DELETE FROM agg_minute WHERE bucket < $1", cutoff)
-	_, _ = db.pool.Exec(ctx, "DELETE FROM alerts WHERE created_at < $1", cutoff)
+	cutoff := now - float64(retentionDays)*86400
+
+	hostOverrides, _ := db.meta.HostRetentionList()
+	sevOverrides, _ := db.meta.SevRetentionList()
+
+	// default retention, excluding hosts/severities with their own overrides
+	var defFilter []string
+	for _, h := range hostOverrides {
+		defFilter = append(defFilter, "NOT host:"+lqlQuote(h.Host))
+	}
+	for _, sv := range sevOverrides {
+		defFilter = append(defFilter, "NOT severity:"+strconv.Itoa(sv.Severity))
+	}
+	db.deleteOlderThan(ctx, "default", cutoff, strings.Join(defFilter, " "))
+
+	// severity tier overrides (hosts with their own override stay excluded)
+	for _, sv := range sevOverrides {
+		sevCutoff := now - float64(sv.Days)*86400
+		f := "severity:" + strconv.Itoa(sv.Severity)
+		for _, h := range hostOverrides {
+			f += " NOT host:" + lqlQuote(h.Host)
+		}
+		db.deleteOlderThan(ctx, fmt.Sprintf("sev-%d", sv.Severity), sevCutoff, f)
+	}
+
+	// host overrides
+	for _, h := range hostOverrides {
+		hostCutoff := now - float64(h.Days)*86400
+		db.deleteOlderThan(ctx, "host-"+h.Host, hostCutoff, "host:"+lqlQuote(h.Host))
+	}
+
+	// prune alerts older than the global cutoff (legacy: created_at < cutoff)
+	if err := db.meta.AlertsPrune(cutoff); err != nil {
+		log.Printf("alerts prune: %v", err)
+	}
+}
+
+// deleteOlderThan counts matching rows, schedules the delete task and
+// decrements total_logs so the counter tracks rows still stored.
+func (db *Database) deleteOlderThan(ctx context.Context, name string, cutoff float64, filter string) {
+	filter = strings.TrimSpace(filter)
+	if filter == "" {
+		filter = "*"
+	}
+	f, err := logstorage.ParseFilter(filter)
+	if err != nil {
+		log.Printf("purge filter %s: %v", name, err)
+		return
+	}
+	// count rows the task will delete (filter AND ts <= cutoff) so the legacy
+	// total_logs counter stays in sync; absolute time form is required because
+	// LogsQL `_time:<D` means "age < D" (newest D), not SQL-style "older than D".
+	if n := db.countQuery(ctx, filter+" _time:<="+lqlTime(float64(cutoff))); n > 0 {
+		if err := db.meta.IncCounter("total_logs", -n); err != nil {
+			log.Printf("total_logs counter: %v", err)
+		}
+	}
+	taskID := "purge-" + regexp.MustCompile(`[^a-zA-Z0-9_-]+`).ReplaceAllString(name, "-") +
+		"-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	if err := db.storage.DeleteRunTask(ctx, taskID, int64(cutoff*1e9),
+		[]logstorage.TenantID{db.tenant}, f); err != nil {
+		log.Printf("purge task %s: %v", name, err)
+	}
+}
+
+func nowSec() float64 { return float64(time.Now().Unix()) }
+
+// errBackupBusy is returned when a backup is already running.
+var errBackupBusy = errors.New("backup already in progress")
+
+// backup creates a consistent, restorable copy of the data dir under
+// <DataDir>/backups/<unix-ts>/, following VictoriaLogs' own backup flow:
+//
+//  1. gate intake (ingestMu.Lock) so the writer queue can drain
+//  2. wait until queue==0 && writeInFlight==0 (every accepted row in storage)
+//  3. DebugFlush + hardlinked partition snapshots (self-flushing; the same
+//     production-tested path vlstorage's backup API uses)
+//  4. ungate intake — blocked only for steps 1-3 (milliseconds plus drain)
+//  5. copy the snapshot trees + a consistent meta.db (bbolt Tx.WriteTo)
+//  6. delete the snapshots, write backup.json LAST (completeness marker),
+//     prune old backups
+//
+// Queries and ingest stay online throughout the copy. Snapshots hardlink
+// immutable part files, so retention deletes racing the copy are safe.
+func (db *Database) backup() (map[string]interface{}, error) {
+	start := time.Now()
+
+	if !db.backupRunning.CompareAndSwap(false, true) {
+		return nil, errBackupBusy
+	}
+	defer db.backupRunning.Store(false)
+
+	db.ingestMu.Lock()
+	drained := func() bool {
+		return len(db.queue) == 0 && atomic.LoadInt64(&db.writeInFlight) == 0
+	}
+	deadline := time.Now().Add(60 * time.Second)
+	for !drained() && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !drained() {
+		db.ingestMu.Unlock()
+		return nil, fmt.Errorf("writer queue did not drain (queue=%d inflight=%d)",
+			len(db.queue), atomic.LoadInt64(&db.writeInFlight))
+	}
+	db.storage.DebugFlush()
+
+	// Snapshot creation can panic (Must* helpers); recover so one failed
+	// backup can never take the server down, and always clean up snapshots.
+	var snapPaths []string
+	err := func() (err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("partition snapshot: %v", r)
+			}
+		}()
+		snapPaths = db.storage.PartitionSnapshotMustCreate("")
+		return nil
+	}()
+	db.ingestMu.Unlock() // intake resumes before the (potentially long) copy
+	defer func() {
+		for _, p := range snapPaths {
+			if e := db.storage.PartitionSnapshotDelete(p); e != nil {
+				log.Printf("backup: cannot delete snapshot %s: %v", p, e)
+			}
+		}
+	}()
+	if err != nil {
+		return nil, err
+	}
+
+	// materialize: snapshot trees → backup dir (data-dir layout)
+	dst := filepath.Join(db.cfg.DataDir, "backups", strconv.FormatInt(time.Now().Unix(), 10))
+	if err := os.RemoveAll(dst); err != nil { // same-second rerun
+		return nil, err
+	}
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return nil, err
+	}
+	var files int
+	var bytes int64
+	for _, sp := range snapPaths {
+		// sp = .../logstorage/partitions/<YYYYMMDD>/snapshots/<name>
+		day := filepath.Base(filepath.Dir(filepath.Dir(sp)))
+		if len(day) != 8 {
+			return nil, fmt.Errorf("unexpected snapshot path %q", sp)
+		}
+		f, b, err := copyTree(sp, filepath.Join(dst, "logstorage", "partitions", day))
+		if err != nil {
+			return nil, fmt.Errorf("copy snapshot %s: %w", sp, err)
+		}
+		files += f
+		bytes += b
+	}
+
+	// consistent meta.db (settings, rules, views, alerts, overrides)
+	mf, err := os.Create(filepath.Join(dst, "meta.db"))
+	if err != nil {
+		return nil, err
+	}
+	if err := db.meta.CopyTo(mf); err != nil {
+		mf.Close()
+		return nil, fmt.Errorf("meta.db snapshot: %w", err)
+	}
+	if err := mf.Close(); err != nil {
+		return nil, err
+	}
+
+	manifest := map[string]interface{}{
+		"ok": true, "path": dst, "version": VERSION,
+		"created_at":   time.Now().UTC().Format(time.RFC3339),
+		"partitions":   len(snapPaths),
+		"files":        files,
+		"bytes":        bytes,
+		"duration_ms":  time.Since(start).Milliseconds(),
+		"layout":       "loghall-backup-v1",
+		"restored_via": "replace data dir's logstorage/partitions + meta.db",
+	}
+	mb, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	// manifest written last: its presence marks the backup complete
+	if err := os.WriteFile(filepath.Join(dst, "backup.json"), mb, 0o644); err != nil {
+		return nil, err
+	}
+	db.pruneBackups(7)
+	return manifest, nil
+}
+
+// pruneBackups keeps the newest `keep` backup directories, removing older
+// ones (backup dir names are unix-seconds, so name order is age order).
+func (db *Database) pruneBackups(keep int) {
+	dir := filepath.Join(db.cfg.DataDir, "backups")
+	des, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	var names []string
+	for _, de := range des {
+		if de.IsDir() {
+			names = append(names, de.Name())
+		}
+	}
+	sort.Strings(names)
+	for len(names) > keep {
+		if err := os.RemoveAll(filepath.Join(dir, names[0])); err != nil {
+			log.Printf("backup prune %s: %v", names[0], err)
+			break
+		}
+		names = names[1:]
+	}
+}
+
+// copyTree recursively copies regular files from src to dst (merging into
+// dst when it already exists), returning file and byte counts. A missing
+// src is not an error: retention may detach a partition between snapshot
+// creation and copy — that data is expired anyway.
+func copyTree(src, dst string) (int, int64, error) {
+	files := 0
+	var bytes int64
+	err := filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		rel, rerr := filepath.Rel(src, path)
+		if rerr != nil {
+			return rerr
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		n, err := copyFile(path, target)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		files++
+		bytes += n
+		return nil
+	})
+	return files, bytes, err
+}
+
+// copyFile writes src to dst (creating parents via copyTree's MkdirAll),
+// preserving the source mode.
+func copyFile(src, dst string) (int64, error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return 0, err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return 0, err
+	}
+	n, cerr := io.Copy(out, in)
+	if cerr != nil {
+		out.Close()
+		return n, cerr
+	}
+	if fi, err := in.Stat(); err == nil {
+		_ = os.Chmod(dst, fi.Mode().Perm())
+	}
+	return n, out.Close()
+}
+
+// runQuery executes a LogsQL query. The storage invokes the callback
+// concurrently from multiple readers — fn must synchronize its own state.
+func (db *Database) runQuery(ctx context.Context, qStr string, fn func(*logstorage.DataBlock)) error {
+	q, err := logstorage.ParseQuery(qStr)
+	if err != nil {
+		return fmt.Errorf("parse query %q: %w", qStr, err)
+	}
+	qctx := logstorage.NewQueryContext(ctx, &logstorage.QueryStats{},
+		[]logstorage.TenantID{db.tenant}, q, false, nil)
+	return db.storage.RunQuery(qctx, func(_ uint, blk *logstorage.DataBlock) {
+		fn(blk)
+	})
+}
+
+// countQuery returns the number of rows matching the filter expression.
+func (db *Database) countQuery(ctx context.Context, filter string) int64 {
+	var n int64
+	var mu sync.Mutex
+	err := db.runQuery(ctx, filter+" | stats count()", func(blk *logstorage.DataBlock) {
+		col := blk.GetColumnByName("count(*)")
+		if col == nil {
+			col = blk.GetColumnByName("count()")
+		}
+		if col == nil {
+			return
+		}
+		var c int64
+		for _, v := range col.Values {
+			x, _ := strconv.ParseInt(v, 10, 64)
+			c += x
+		}
+		mu.Lock()
+		n += c
+		mu.Unlock()
+	})
+	if err != nil {
+		log.Printf("count query: %v", err)
+	}
+	return n
+}
+
+// ── compression ──
+
+func gzipBytes(data []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	w := gzip.NewWriter(&buf)
+	if _, err := w.Write(data); err != nil {
+		return nil, err
+	}
+	if err := w.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func gunzipBytes(data []byte) ([]byte, error) {
+	r, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	return io.ReadAll(r)
 }
 
 // ── rules ──
 
 func (db *Database) reloadRules(ctx context.Context) error {
-	rows, err := db.pool.Query(ctx, "SELECT * FROM rules WHERE enabled=1")
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-
-	var rules []rule
-	for rows.Next() {
-		var r rule
-		err := rows.Scan(&r.ID, &r.Name, &r.Enabled, &r.Pattern, &r.IsRegex,
-			&r.MaxSeverity, &r.Host, &r.App, &r.CreatedAt)
-		if err != nil {
-			continue
-		}
-		r.Enabled = true
-		if r.IsRegex && r.Pattern != "" {
-			rx, err := regexp.Compile(`(?i)` + r.Pattern)
-			if err == nil {
-				r.compiledRe = rx
+	rules := db.meta.RulesEnabled()
+	for i := range rules {
+		rules[i].Enabled = 1
+		if rules[i].IsRegex != 0 && rules[i].Pattern != "" {
+			if rx, err := regexp.Compile(`(?i)` + rules[i].Pattern); err == nil {
+				rules[i].compiledRe = rx
 			}
 		}
-		rules = append(rules, r)
 	}
 
 	db.rulesMu.Lock()
@@ -872,6 +1960,10 @@ func runUDP(ctx context.Context, addr string, db *Database) {
 		log.Fatalf("listen udp: %v", err)
 	}
 	defer conn.Close()
+	// bump receive buffer to survive bursts
+	if err := conn.SetReadBuffer(4 * 1024 * 1024); err != nil {
+		log.Printf("udp SO_RCVBUF: %v", err)
+	}
 	log.Printf("UDP listening on %s", addr)
 
 	buf := make([]byte, 65535)
@@ -892,6 +1984,10 @@ func runUDP(ctx context.Context, addr string, db *Database) {
 		}
 		raw := make([]byte, n)
 		copy(raw, buf[:n])
+		// truncate oversized UDP datagrams (safe limit: 60KB)
+		if len(raw) > 60000 {
+			raw = raw[:60000]
+		}
 		db.Ingest(raw, "udp", srcIP)
 	}
 }
@@ -932,34 +2028,139 @@ func handleTCP(conn net.Conn, db *Database) {
 	if addr, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
 		srcIP = addr.IP.String()
 	}
+	if !db.ipAllowed(srcIP) {
+		return
+	}
 
-	scanner := bufio.NewScanner(conn)
-	scanner.Buffer(make([]byte, 65535), 65535)
-	for scanner.Scan() {
-		raw := scanner.Bytes()
-		if len(raw) == 0 {
+	conn.SetReadDeadline(time.Now().Add(10 * time.Minute))
+	var buf []byte
+	tmp := make([]byte, 8192)
+	const MAX_BUF = MAX_MSG * 2
+	for {
+		n, err := conn.Read(tmp)
+		if err != nil {
+			if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) &&
+				!strings.Contains(err.Error(), "i/o timeout") {
+				log.Printf("tcp read: %v", err)
+			}
+			// On connection close, try to ingest any remaining buffered data
+			if len(buf) > 0 {
+				// Try to extract complete frames from remaining buffer
+				for len(buf) > 0 {
+					frame, consumed := extractFrame(buf)
+					if frame == nil {
+						// No complete frame — ingest the remainder as-is
+						cp := make([]byte, len(buf))
+						copy(cp, buf)
+						db.Ingest(cp, "tcp", srcIP)
+						break
+					}
+					cp := make([]byte, len(frame))
+					copy(cp, frame)
+					db.Ingest(cp, "tcp", srcIP)
+					buf = buf[consumed:]
+				}
+			}
+			return
+		}
+		conn.SetReadDeadline(time.Now().Add(10 * time.Minute))
+		buf = append(buf, tmp[:n]...)
+		// Cap buffer to prevent OOM from slow-loris or broken clients
+		if len(buf) > MAX_BUF {
+			log.Printf("tcp: buffer overflow from %s, flushing %d bytes", srcIP, len(buf))
+			// Try to split on newlines before giving up — don't ingest entire buffer as one message
+			for len(buf) > 0 {
+				frame, consumed := extractFrame(buf)
+				if frame == nil {
+					break
+				}
+				cp := make([]byte, len(frame))
+				copy(cp, frame)
+				db.Ingest(cp, "tcp", srcIP)
+				buf = buf[consumed:]
+			}
+			// If anything remains after extraction, drop it (corrupt/overly large)
+			if len(buf) > 0 {
+				log.Printf("tcp: discarding %d unparseable bytes from %s", len(buf), srcIP)
+				buf = buf[:0]
+			}
 			continue
 		}
-		cp := make([]byte, len(raw))
-		copy(cp, raw)
-		db.Ingest(cp, "tcp", srcIP)
+		for {
+			frame, consumed := extractFrame(buf)
+			if frame == nil {
+				break
+			}
+			cp := make([]byte, len(frame))
+			copy(cp, frame)
+			db.Ingest(cp, "tcp", srcIP)
+			buf = buf[consumed:]
+		}
 	}
+}
+
+const MAX_MSG = 64 * 1024
+
+func extractFrame(buf []byte) ([]byte, int) {
+	if len(buf) == 0 {
+		return nil, 0
+	}
+	// RFC 6587 octet counting: "1234 <msg>"
+	if buf[0] >= '0' && buf[0] <= '9' {
+		sp := -1
+		limit := 10
+		if limit > len(buf) {
+			limit = len(buf)
+		}
+		for i := 0; i < limit; i++ {
+			if buf[i] == ' ' {
+				sp = i
+				break
+			}
+			if buf[i] < '0' || buf[i] > '9' {
+				break
+			}
+		}
+		if sp > 0 {
+			n, err := strconv.Atoi(string(buf[:sp]))
+			if err == nil && n > 0 && n <= MAX_MSG {
+				end := sp + 1 + n
+				if len(buf) >= end {
+					return buf[sp+1 : end], end
+				}
+				return nil, 0 // wait for more data
+			}
+		}
+	}
+	// Newline-delimited framing
+	for i := 0; i < len(buf); i++ {
+		if buf[i] == '\n' {
+			return buf[:i], i + 1
+		}
+	}
+	// NUL-delimited framing (some Cisco/TCP syslog implementations)
+	for i := 0; i < len(buf); i++ {
+		if buf[i] == 0 {
+			return buf[:i], i + 1
+		}
+	}
+	return nil, 0
 }
 
 // ── forwarder ──
 
 type Forwarder struct {
-	enabled      bool
-	host         string
-	port         int
-	proto        string
-	minSeverity  int
-	queue        chan []byte
-	dropped      int64
-	sent         int64
-	lastError    string
-	mu           sync.RWMutex
-	onEvent      func(string, string)
+	enabled     bool
+	host        string
+	port        int
+	proto       string
+	minSeverity int
+	queue       chan []byte
+	dropped     int64
+	sent        int64
+	lastError   string
+	mu          sync.RWMutex
+	onEvent     func(string, string)
 }
 
 func NewForwarder(onEvent func(string, string)) *Forwarder {
@@ -973,6 +2174,9 @@ func NewForwarder(onEvent func(string, string)) *Forwarder {
 }
 
 func (f *Forwarder) Configure(enabled bool, host string, port int, proto string, minSev int) {
+	if f == nil {
+		return
+	}
 	f.mu.Lock()
 	f.enabled = enabled && host != ""
 	f.host = host
@@ -985,6 +2189,12 @@ func (f *Forwarder) Configure(enabled bool, host string, port int, proto string,
 }
 
 func (f *Forwarder) Stats() map[string]interface{} {
+	if f == nil {
+		return map[string]interface{}{
+			"enabled": false, "sent": 0, "dropped": 0,
+			"queue": 0, "last_error": "",
+		}
+	}
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	return map[string]interface{}{
@@ -1010,31 +2220,99 @@ func (f *Forwarder) Feed(e *logEntry) {
 }
 
 func (f *Forwarder) run() {
+	var conn net.Conn
+	var connAddr string
+	var connProto string
+	backoff := time.Second
+
 	for {
 		raw, ok := <-f.queue
 		if !ok {
+			if conn != nil {
+				conn.Close()
+			}
 			return
 		}
 		f.mu.RLock()
 		enabled, host, port, proto := f.enabled, f.host, f.port, f.proto
 		f.mu.RUnlock()
 		if !enabled {
+			if conn != nil {
+				conn.Close()
+				conn = nil
+			}
 			continue
 		}
-		addr := fmt.Sprintf("%s:%d", host, port)
+
+		addr := net.JoinHostPort(host, strconv.Itoa(port))
+
+		// Reconnect if config changed or connection lost
+		if conn != nil && (connAddr != addr || connProto != proto) {
+			conn.Close()
+			conn = nil
+		}
+
+		if conn == nil {
+			var err error
+			if proto == "tcp" {
+				conn, err = net.DialTimeout("tcp", addr, 5*time.Second)
+			} else {
+				conn, err = net.DialTimeout("udp", addr, 2*time.Second)
+			}
+			if err != nil {
+				conn = nil
+				f.mu.Lock()
+				f.lastError = err.Error()
+				f.mu.Unlock()
+				if f.onEvent != nil {
+					f.onEvent("forwarder", fmt.Sprintf("connect to %s failed: %v", addr, err))
+				}
+				// Re-queue the message instead of dropping it
+				select {
+				case f.queue <- raw:
+				default:
+					atomic.AddInt64(&f.dropped, 1)
+				}
+				time.Sleep(backoff)
+				if backoff < 10*time.Second {
+					backoff *= 2
+				}
+				continue
+			}
+			connAddr = addr
+			connProto = proto
+			backoff = time.Second
+		}
+
 		var err error
 		if proto == "tcp" {
-			err = f.sendTCP(addr, raw)
+			_, err = conn.Write(append(raw, '\n'))
 		} else {
-			err = f.sendUDP(addr, raw)
+			// truncate oversized UDP datagrams
+			toSend := raw
+			if len(toSend) > 60000 {
+				toSend = toSend[:60000]
+			}
+			_, err = conn.Write(toSend)
 		}
 		if err != nil {
 			f.mu.Lock()
 			f.lastError = err.Error()
 			f.mu.Unlock()
-			atomic.AddInt64(&f.dropped, 1)
 			if f.onEvent != nil {
 				f.onEvent("forwarder", fmt.Sprintf("send to %s failed: %v", addr, err))
+			}
+			conn.Close()
+			conn = nil
+			// Re-queue the message instead of dropping it
+			select {
+			case f.queue <- raw:
+			default:
+				atomic.AddInt64(&f.dropped, 1)
+			}
+			time.Sleep(backoff)
+			if backoff < 10*time.Second {
+				backoff *= 2
 			}
 		} else {
 			atomic.AddInt64(&f.sent, 1)
@@ -1043,26 +2321,6 @@ func (f *Forwarder) run() {
 			f.mu.Unlock()
 		}
 	}
-}
-
-func (f *Forwarder) sendUDP(addr string, raw []byte) error {
-	conn, err := net.DialTimeout("udp", addr, 2*time.Second)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	_, err = conn.Write(raw)
-	return err
-}
-
-func (f *Forwarder) sendTCP(addr string, raw []byte) error {
-	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	_, err = conn.Write(append(raw, '\n'))
-	return err
 }
 
 // ── HTTP API ──
@@ -1078,7 +2336,12 @@ type APIServer struct {
 }
 
 func (s *APIServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if s.uiPass != "" {
+	path := r.URL.Path
+
+	// /api/health stays unauthenticated so container/orchestrator
+	// healthchecks keep working when UI_PASSWORD is set; it exposes only
+	// version and runtime stats.
+	if s.uiPass != "" && path != "/api/health" {
 		user, pass, ok := r.BasicAuth()
 		if !ok || user != s.uiUser || pass != s.uiPass {
 			w.Header().Set("WWW-Authenticate", `Basic realm="syslog"`)
@@ -1086,8 +2349,6 @@ func (s *APIServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-
-	path := r.URL.Path
 
 	// static files
 	if path == "/" || path == "/index.html" {
@@ -1101,7 +2362,16 @@ func (s *APIServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch path {
 	case "/api/health":
-		s.jsonResp(w, map[string]interface{}{"ok": true, "version": s.version, "time": time.Now().Unix()})
+		// cheap runtime stats for 24/7 monitoring; kept unauthenticated
+		// (see ServeHTTP) so the container healthcheck keeps working even
+		// when UI_PASSWORD is set.
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		s.jsonResp(w, map[string]interface{}{"ok": true, "version": s.version,
+			"build": BUILD_NUM, "build_date": BUILD_DATE, "time": time.Now().Unix(),
+			"uptime_s": int(time.Since(processStart).Seconds()),
+			"heap_mb":  ms.HeapAlloc >> 20, "goroutines": runtime.NumGoroutine(),
+			"queue": s.db.QueueLen(), "dropped": s.db.Dropped()})
 	case "/api/logs":
 		s.handleLogs(w, r)
 	case "/api/stats":
@@ -1138,6 +2408,14 @@ func (s *APIServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else if r.Method == "DELETE" {
 			s.handleSevRetentionDelete(w, r)
 		}
+	case "/api/filters/hosts":
+		if r.Method == "GET" {
+			s.handleSevFilterGet(w, r)
+		} else if r.Method == "POST" {
+			s.handleSevFilterSet(w, r)
+		} else if r.Method == "DELETE" {
+			s.handleSevFilterDelete(w, r)
+		}
 	case "/api/rules":
 		if r.Method == "GET" {
 			s.handleRulesGet(w, r)
@@ -1164,6 +2442,8 @@ func (s *APIServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleExport(w, r)
 	case "/api/maintenance/rebuild-stats":
 		s.handleRebuildStats(w, r)
+	case "/api/maintenance/backup":
+		s.handleBackup(w, r)
 	default:
 		// check DELETE /api/rules/{id}, DELETE /api/views/{id}
 		if r.Method == "DELETE" {
@@ -1175,6 +2455,10 @@ func (s *APIServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				s.handleViewDelete(w, r, path)
 				return
 			}
+		}
+		if r.Method == "POST" && strings.HasPrefix(path, "/api/alerts/ack/") {
+			s.handleAlertAckOne(w, r, path)
+			return
 		}
 		http.Error(w, `{"error":"not found"}`, 404)
 	}
@@ -1219,24 +2503,185 @@ func (s *APIServer) serveStatic(w http.ResponseWriter, name string) {
 		s.errResp(w, "not found", 404)
 		return
 	}
-	ct := "application/octet-stream"
-	if strings.HasSuffix(name, ".html") {
-		ct = "text/html"
-	} else if strings.HasSuffix(name, ".js") {
-		ct = "application/javascript"
-	} else if strings.HasSuffix(name, ".css") {
-		ct = "text/css"
+	ct := mime.TypeByExtension(filepath.Ext(name))
+	if ct == "" {
+		ct = "application/octet-stream"
 	}
 	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "no-store")
 	w.Write(data)
 }
 
 // ── individual handlers ──
 
+// lqlEscape escapes s for use inside a LogsQL double-quoted term.
+func lqlEscape(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	return strings.ReplaceAll(s, `"`, `\"`)
+}
+
+// lqlRegexContains builds a `_msg:~"..."` clause matching q as a
+// case-insensitive literal substring (legacy `message ILIKE %q%`).
+func lqlRegexContains(q string) string {
+	re := `(?i)\Q` + strings.ReplaceAll(q, `\E`, `\E\\E\Q`) + `\E`
+	re = strings.ReplaceAll(re, `\`, `\\`)
+	re = strings.ReplaceAll(re, `"`, `\"`)
+	return `_msg:~"` + re + `"`
+}
+
+// lqlTime renders unix seconds as an absolute LogsQL timestamp (UTC).
+func lqlTime(ts float64) string {
+	return time.Unix(0, int64(ts*1e9)).UTC().Format(time.RFC3339Nano)
+}
+
+// buildLQL translates the legacy buildWhere parameters into a LogsQL filter.
+func buildLQL(p map[string]string) string {
+	var parts []string
+	if q := p["q"]; q != "" {
+		parts = append(parts, lqlRegexContains(q))
+	}
+	if sev := p["severity"]; sev != "" {
+		var or []string
+		for _, x := range strings.Split(sev, ",") {
+			x = strings.TrimSpace(x)
+			if x == "" {
+				continue
+			}
+			v, err := strconv.Atoi(x)
+			if err != nil {
+				v = 0 // legacy bound Atoi failures as 0
+			}
+			or = append(or, "severity:"+strconv.Itoa(v))
+		}
+		if len(or) > 0 {
+			parts = append(parts, "("+strings.Join(or, " OR ")+")")
+		}
+	}
+	if fac := p["facility"]; fac != "" {
+		v, err := strconv.Atoi(fac)
+		if err != nil {
+			v = 0
+		}
+		parts = append(parts, "facility:"+strconv.Itoa(v))
+	}
+	if h := p["host"]; h != "" {
+		parts = append(parts, `host:"`+lqlEscape(h)+`"`)
+	}
+	if a := p["app"]; a != "" {
+		parts = append(parts, `app:"`+lqlEscape(a)+`"`)
+	}
+	if sv := p["since"]; sv != "" {
+		if v, err := strconv.ParseFloat(sv, 64); err == nil {
+			parts = append(parts, "_time:>="+lqlTime(v))
+		}
+	}
+	if uv := p["until"]; uv != "" {
+		if v, err := strconv.ParseFloat(uv, 64); err == nil {
+			parts = append(parts, "_time:<="+lqlTime(v))
+		}
+	}
+	if bid := p["before_id"]; bid != "" {
+		if v, err := strconv.ParseInt(bid, 10, 64); err == nil {
+			parts = append(parts, "id:<"+strconv.FormatInt(v, 10))
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+// lqlStar turns an empty filter into the match-all filter: LogsQL rejects
+// queries that consist of pipes only.
+func lqlStar(f string) string {
+	if strings.TrimSpace(f) == "" {
+		return "*"
+	}
+	return f
+}
+
+// logColumns is the explicit `| fields` projection used by row-returning
+// queries. It matches exactly what blockEntries reads. It also keeps the
+// fields filter from including _stream: VictoriaLogs resolves _stream per
+// block via the indexdb, and blocks of streams registered within the last
+// few seconds fail that lookup and are silently dropped from the result
+// (VictoriaMetrics#6042). Projecting an explicit column list never asks
+// for _stream, so freshly ingested rows stay visible.
+const logColumns = "id, received_at, ts, host, app, procid, msgid, " +
+	"facility, severity, proto, src_ip, _msg"
+
+// blockEntries converts a raw-log query block into logEntry values.
+// Empty or missing columns map to zero values, matching the legacy row scan.
+func blockEntries(blk *logstorage.DataBlock) []logEntry {
+	idC := blk.GetColumnByName("id")
+	raC := blk.GetColumnByName("received_at")
+	tsC := blk.GetColumnByName("ts")
+	hostC := blk.GetColumnByName("host")
+	appC := blk.GetColumnByName("app")
+	procC := blk.GetColumnByName("procid")
+	msgidC := blk.GetColumnByName("msgid")
+	facC := blk.GetColumnByName("facility")
+	sevC := blk.GetColumnByName("severity")
+	protoC := blk.GetColumnByName("proto")
+	srcC := blk.GetColumnByName("src_ip")
+	msgC := blk.GetColumnByName("_msg")
+	n := blk.RowsCount()
+	out := make([]logEntry, 0, n)
+	for i := 0; i < n; i++ {
+		var e logEntry
+		if idC != nil {
+			e.ID, _ = strconv.ParseInt(idC.Values[i], 10, 64)
+		}
+		if raC != nil {
+			e.ReceivedAt, _ = strconv.ParseFloat(raC.Values[i], 64)
+		}
+		if tsC != nil && tsC.Values[i] != "" {
+			v := tsC.Values[i]
+			e.Ts = &v
+		}
+		if hostC != nil {
+			e.Host = hostC.Values[i]
+		}
+		if appC != nil {
+			e.App = appC.Values[i]
+		}
+		if procC != nil {
+			e.Procid = procC.Values[i]
+		}
+		if msgidC != nil {
+			e.Msgid = msgidC.Values[i]
+		}
+		if facC != nil {
+			e.Facility, _ = strconv.Atoi(facC.Values[i])
+		}
+		if sevC != nil {
+			e.Severity, _ = strconv.Atoi(sevC.Values[i])
+		}
+		if protoC != nil {
+			e.Proto = protoC.Values[i]
+		}
+		if srcC != nil {
+			e.SrcIP = srcC.Values[i]
+		}
+		if msgC != nil {
+			e.Message = msgC.Values[i]
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// sevBand maps a severity to the response bands: err=0-3, warn=4, info=5-7.
+func sevBand(sev int) int {
+	if sev <= 3 {
+		return 0
+	}
+	if sev == 4 {
+		return 1
+	}
+	return 2
+}
+
 func (s *APIServer) handleLogs(w http.ResponseWriter, r *http.Request) {
 	ctx := context.Background()
 	p := s.qs(r)
-	where, params := s.buildWhere(p)
 
 	limit := 100
 	if v, err := strconv.Atoi(p["limit"]); err == nil {
@@ -1246,32 +2691,18 @@ func (s *APIServer) handleLogs(w http.ResponseWriter, r *http.Request) {
 		limit = 1000
 	}
 
-	sql := "SELECT id,received_at,ts,host,app,procid,msgid,facility,severity,proto,src_ip,message,raw FROM logs"
-	if len(where) > 0 {
-		sql += " WHERE " + strings.Join(where, " AND ")
-	}
-	sql += " ORDER BY id DESC LIMIT " + strconv.Itoa(limit)
-
-	rows, err := s.db.pool.Query(ctx, sql, params...)
-	if err != nil {
+	qStr := strings.TrimSpace(lqlStar(buildLQL(p)) +
+		fmt.Sprintf(" | sort by (id) desc limit %d", limit) + " | fields " + logColumns)
+	logs := make([]logEntry, 0)
+	var mu sync.Mutex
+	if err := s.db.runQuery(ctx, qStr, func(blk *logstorage.DataBlock) {
+		entries := blockEntries(blk)
+		mu.Lock()
+		logs = append(logs, entries...)
+		mu.Unlock()
+	}); err != nil {
 		s.errResp(w, err.Error(), 500)
 		return
-	}
-	defer rows.Close()
-
-	logs := make([]logEntry, 0)
-	for rows.Next() {
-		var e logEntry
-		var raw *string
-		err := rows.Scan(&e.ID, &e.ReceivedAt, &e.Ts, &e.Host, &e.App, &e.Procid,
-			&e.Msgid, &e.Facility, &e.Severity, &e.Proto, &e.SrcIP, &e.Message, &raw)
-		if err != nil {
-			continue
-		}
-		if raw != nil {
-			e.Raw = *raw
-		}
-		logs = append(logs, e)
 	}
 	s.jsonResp(w, map[string]interface{}{"logs": logs})
 }
@@ -1279,118 +2710,188 @@ func (s *APIServer) handleLogs(w http.ResponseWriter, r *http.Request) {
 func (s *APIServer) handleStats(w http.ResponseWriter, r *http.Request) {
 	ctx := context.Background()
 	now := float64(time.Now().Unix())
+	minuteNow := math.Floor(now/60) * 60
+	var mu sync.Mutex
 
-	var total int64
-	s.db.pool.QueryRow(ctx, "SELECT COALESCE(value,0) FROM counters WHERE key='total_logs'").Scan(&total)
+	total := s.db.meta.GetCounter("total_logs")
 
-	// 24h stats
-	type dayStats struct {
-		N  int
-		C0 int
-		C1 int
-		C2 int
-		C3 int
-		C4 int
-		C5 int
-		C6 int
-		C7 int
+	// legacy `bucket > now-86400` on minute buckets ⇔ rows at or after
+	// floor(now/60)*60 - 86340; the hour window ⇔ floor(now/60)*60 - 3540.
+	since24 := minuteNow - 86340
+	sinceHour := minuteNow - 3540
+
+	// 24h severity distribution
+	bySev := map[string]int{"0": 0, "1": 0, "2": 0, "3": 0, "4": 0, "5": 0, "6": 0, "7": 0}
+	if err := s.db.runQuery(ctx,
+		"_time:>="+lqlTime(since24)+" | stats by (severity) count()", func(blk *logstorage.DataBlock) {
+			sevC := blk.GetColumnByName("severity")
+			cntC := blk.GetColumnByName("count(*)")
+			if cntC == nil {
+				cntC = blk.GetColumnByName("count()")
+			}
+			if sevC == nil || cntC == nil {
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			for i := range sevC.Values {
+				v, _ := strconv.Atoi(cntC.Values[i])
+				k := sevC.Values[i]
+				if _, ok := bySev[k]; ok {
+					bySev[k] += v
+				}
+			}
+		}); err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
 	}
-	var ds dayStats
-	s.db.pool.QueryRow(ctx,
-		`SELECT COALESCE(SUM(n),0),COALESCE(SUM(c0),0),COALESCE(SUM(c1),0),COALESCE(SUM(c2),0),
-		 COALESCE(SUM(c3),0),COALESCE(SUM(c4),0),COALESCE(SUM(c5),0),COALESCE(SUM(c6),0),COALESCE(SUM(c7),0)
-		 FROM agg_minute WHERE bucket > $1`, now-86400).Scan(
-		&ds.N, &ds.C0, &ds.C1, &ds.C2, &ds.C3, &ds.C4, &ds.C5, &ds.C6, &ds.C7)
 
-	bySev := map[string]int{
-		"0": ds.C0, "1": ds.C1, "2": ds.C2, "3": ds.C3,
-		"4": ds.C4, "5": ds.C5, "6": ds.C6, "7": ds.C7,
-	}
+	lastHour := s.db.countQuery(ctx, "_time:>="+lqlTime(sinceHour))
 
-	var lastHour int64
-	s.db.pool.QueryRow(ctx, "SELECT COALESCE(SUM(n),0) FROM agg_minute WHERE bucket > $1", now-3600).Scan(&lastHour)
-
-	// top hosts
-	rows, _ := s.db.pool.Query(ctx,
-		"SELECT host, SUM(n)::int c FROM agg_minute WHERE bucket > $1 GROUP BY host ORDER BY c DESC LIMIT 10", now-86400)
-	type kv struct {
+	// top hosts over 24h
+	type hostKv struct {
 		K string `json:"host"`
 		V int    `json:"c"`
 	}
-	var topHosts []kv
-	for rows.Next() {
-		var k kv
-		rows.Scan(&k.K, &k.V)
-		topHosts = append(topHosts, k)
+	var topHosts []hostKv
+	if err := s.db.runQuery(ctx,
+		"_time:>="+lqlTime(since24)+" | stats by (host) count()", func(blk *logstorage.DataBlock) {
+			kC := blk.GetColumnByName("host")
+			cntC := blk.GetColumnByName("count(*)")
+			if cntC == nil {
+				cntC = blk.GetColumnByName("count()")
+			}
+			if kC == nil || cntC == nil {
+				return
+			}
+			var got []hostKv
+			for i := range kC.Values {
+				v, _ := strconv.Atoi(cntC.Values[i])
+				got = append(got, hostKv{K: kC.Values[i], V: v})
+			}
+			sort.Slice(got, func(a, b int) bool { return got[a].V > got[b].V })
+			if len(got) > 10 {
+				got = got[:10]
+			}
+			mu.Lock()
+			topHosts = append(topHosts, got...)
+			mu.Unlock()
+		}); err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
 	}
-	rows.Close()
-
-	// top apps
-	rows, _ = s.db.pool.Query(ctx,
-		"SELECT app, SUM(n)::int c FROM agg_minute WHERE bucket > $1 AND app != '' GROUP BY app ORDER BY c DESC LIMIT 10", now-86400)
-	var topApps []kv
-	for rows.Next() {
-		var k kv
-		rows.Scan(&k.K, &k.V)
-		topApps = append(topApps, k)
+	if topHosts != nil && len(topHosts) > 10 {
+		topHosts = topHosts[:10]
 	}
-	rows.Close()
 
-	// timeline (last hour, per minute)
-	start := int64(now/60)*60 - 59*60
-	rows, _ = s.db.pool.Query(ctx,
-		"SELECT bucket b, SUM(c0+c1+c2+c3) e, SUM(c4) w, SUM(c5+c6+c7) i FROM agg_minute WHERE bucket > $1 GROUP BY b ORDER BY b", now-3600)
+	// top apps over 24h (legacy excluded empty app names)
+	type appKv struct {
+		K string `json:"app"`
+		V int    `json:"c"`
+	}
+	var topApps []appKv
+	if err := s.db.runQuery(ctx,
+		"_time:>="+lqlTime(since24)+" | stats by (app) count()", func(blk *logstorage.DataBlock) {
+			kC := blk.GetColumnByName("app")
+			cntC := blk.GetColumnByName("count(*)")
+			if cntC == nil {
+				cntC = blk.GetColumnByName("count()")
+			}
+			if kC == nil || cntC == nil {
+				return
+			}
+			var got []appKv
+			for i := range kC.Values {
+				if kC.Values[i] == "" {
+					continue
+				}
+				v, _ := strconv.Atoi(cntC.Values[i])
+				got = append(got, appKv{K: kC.Values[i], V: v})
+			}
+			sort.Slice(got, func(a, b int) bool { return got[a].V > got[b].V })
+			if len(got) > 10 {
+				got = got[:10]
+			}
+			mu.Lock()
+			topApps = append(topApps, got...)
+			mu.Unlock()
+		}); err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
+	}
+	if topApps == nil {
+		topApps = []appKv{}
+	} else if len(topApps) > 10 {
+		topApps = topApps[:10]
+	}
+
+	// timeline: last hour per minute, folded into err/warn/info bands
 	type timelineBucket struct {
 		T    float64 `json:"t"`
 		Err  int     `json:"err"`
 		Warn int     `json:"warn"`
 		Info int     `json:"info"`
 	}
-	tlMap := make(map[int64][3]int64)
-	for rows.Next() {
-		var b float64
-		var e, wi, inf int64
-		rows.Scan(&b, &e, &wi, &inf)
-		tlMap[int64(b)] = [3]int64{e, wi, inf}
+	start := sinceHour
+	tlMap := make(map[int64][3]int)
+	if err := s.db.runQuery(ctx,
+		"_time:>="+lqlTime(start)+" | stats by (_time:60s, severity) count()", func(blk *logstorage.DataBlock) {
+			tC := blk.GetColumnByName("_time")
+			sevC := blk.GetColumnByName("severity")
+			cntC := blk.GetColumnByName("count(*)")
+			if cntC == nil {
+				cntC = blk.GetColumnByName("count()")
+			}
+			if tC == nil || sevC == nil || cntC == nil {
+				return
+			}
+			for i := range tC.Values {
+				ts, err := time.Parse(time.RFC3339Nano, tC.Values[i])
+				if err != nil {
+					continue
+				}
+				sev, err := strconv.Atoi(sevC.Values[i])
+				if err != nil {
+					continue
+				}
+				v, _ := strconv.Atoi(cntC.Values[i])
+				b := ts.Unix()
+				mu.Lock()
+				cur := tlMap[b]
+				cur[sevBand(sev)] += v
+				tlMap[b] = cur
+				mu.Unlock()
+			}
+		}); err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
 	}
-	rows.Close()
 
 	var buckets []timelineBucket
 	for t := start; t < start+60*60; t += 60 {
-		vals := tlMap[t]
-		buckets = append(buckets, timelineBucket{T: float64(t), Err: int(vals[0]), Warn: int(vals[1]), Info: int(vals[2])})
+		vals := tlMap[int64(t)]
+		buckets = append(buckets, timelineBucket{T: float64(t), Err: vals[0], Warn: vals[1], Info: vals[2]})
 	}
 
-	var unacked int64
-	s.db.pool.QueryRow(ctx, "SELECT COUNT(*) FROM alerts WHERE acked=0").Scan(&unacked)
+	unacked := s.db.meta.AlertsUnackedCount()
 
 	s.jsonResp(w, map[string]interface{}{
-		"total":         total,
-		"last_hour":     lastHour,
-		"by_severity":   bySev,
-		"top_hosts":     topHosts,
-		"top_apps":      topApps,
-		"timeline":      buckets,
+		"total":          total,
+		"last_hour":      lastHour,
+		"by_severity":    bySev,
+		"top_hosts":      topHosts,
+		"top_apps":       topApps,
+		"timeline":       buckets,
 		"unacked_alerts": unacked,
-		"dropped":       s.db.Dropped(),
-		"queue_depth":   s.db.QueueLen(),
-		"fts":           false,
+		"dropped":        s.db.Dropped(),
+		"queue_depth":    s.db.QueueLen(),
+		"fts":            false,
 	})
 }
 
 func (s *APIServer) handleHosts(w http.ResponseWriter, r *http.Request) {
 	ctx := context.Background()
-	rows, err := s.db.pool.Query(ctx,
-		`SELECT h.host, h.n c, h.last_seen, h.worst,
-		 COALESCE(SUM(a.n) / NULLIF(COUNT(DISTINCT a.bucket),0),0)::int avg_per_min
-		 FROM agg_host h LEFT JOIN agg_minute a ON a.host = h.host
-		 GROUP BY h.host, h.n, h.last_seen, h.worst
-		 ORDER BY h.last_seen DESC LIMIT 200`)
-	if err != nil {
-		s.errResp(w, err.Error(), 500)
-		return
-	}
-	defer rows.Close()
+	var mu sync.Mutex
 
 	type hostRow struct {
 		Host      string  `json:"host"`
@@ -1399,32 +2900,134 @@ func (s *APIServer) handleHosts(w http.ResponseWriter, r *http.Request) {
 		Worst     int     `json:"worst"`
 		AvgPerMin int     `json:"avg_per_min"`
 	}
-	var result []hostRow
-	for rows.Next() {
-		var h hostRow
-		rows.Scan(&h.Host, &h.C, &h.LastSeen, &h.Worst, &h.AvgPerMin)
-		result = append(result, h)
+
+	// per-host totals, last seen and worst severity (all time)
+	perHost := map[string]*hostRow{}
+	if err := s.db.runQuery(ctx, `* | stats by (host) count(), max(_time), min(severity)`,
+		func(blk *logstorage.DataBlock) {
+			kC := blk.GetColumnByName("host")
+			cntC := blk.GetColumnByName("count(*)")
+			if cntC == nil {
+				cntC = blk.GetColumnByName("count()")
+			}
+			maxC := blk.GetColumnByName("max(_time)")
+			minC := blk.GetColumnByName("min(severity)")
+			if kC == nil || cntC == nil {
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			for i := range kC.Values {
+				h := &hostRow{Host: kC.Values[i]}
+				h.C, _ = strconv.ParseInt(cntC.Values[i], 10, 64)
+				if maxC != nil && i < len(maxC.Values) {
+					if ts, err := time.Parse(time.RFC3339Nano, maxC.Values[i]); err == nil {
+						h.LastSeen = float64(ts.UnixNano()) / 1e9
+					}
+				}
+				if minC != nil && i < len(minC.Values) {
+					h.Worst, _ = strconv.Atoi(minC.Values[i])
+				} else {
+					h.Worst = 7
+				}
+				perHost[kC.Values[i]] = h
+			}
+		}); err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
+	}
+
+	// distinct active minutes per host for avg_per_min
+	minutes := map[string]int{}
+	if err := s.db.runQuery(ctx, `* | stats by (host, _time:60s) count()`,
+		func(blk *logstorage.DataBlock) {
+			kC := blk.GetColumnByName("host")
+			if kC == nil {
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			for i := range kC.Values {
+				minutes[kC.Values[i]]++
+			}
+		}); err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
+	}
+
+	result := make([]hostRow, 0)
+	for _, h := range perHost {
+		if m := minutes[h.Host]; m > 0 {
+			h.AvgPerMin = int(h.C) / m
+		}
+		result = append(result, *h)
+	}
+	sort.Slice(result, func(a, b int) bool { return result[a].LastSeen > result[b].LastSeen })
+	if len(result) > 200 {
+		result = result[:200]
 	}
 	s.jsonResp(w, result)
 }
 
 func (s *APIServer) handleApps(w http.ResponseWriter, r *http.Request) {
 	ctx := context.Background()
-	rows, err := s.db.pool.Query(ctx,
-		"SELECT DISTINCT app FROM logs WHERE app != '' ORDER BY app LIMIT 200")
-	if err != nil {
+	var mu sync.Mutex
+	type appCount struct {
+		app string
+		c   int
+	}
+	var list []appCount
+	if err := s.db.runQuery(ctx, `* | stats by (app) count()`, func(blk *logstorage.DataBlock) {
+		kC := blk.GetColumnByName("app")
+		cntC := blk.GetColumnByName("count(*)")
+		if cntC == nil {
+			cntC = blk.GetColumnByName("count()")
+		}
+		if kC == nil || cntC == nil {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for i := range kC.Values {
+			if kC.Values[i] == "" {
+				continue
+			}
+			v, _ := strconv.Atoi(cntC.Values[i])
+			list = append(list, appCount{app: kC.Values[i], c: v})
+		}
+	}); err != nil {
 		s.errResp(w, err.Error(), 500)
 		return
 	}
-	defer rows.Close()
-
-	var apps []string
-	for rows.Next() {
-		var a string
-		rows.Scan(&a)
-		apps = append(apps, a)
+	sort.Slice(list, func(a, b int) bool { return list[a].c > list[b].c })
+	if len(list) > 200 {
+		list = list[:200]
+	}
+	apps := make([]string, 0, len(list))
+	for _, a := range list {
+		apps = append(apps, a.app)
 	}
 	s.jsonResp(w, apps)
+}
+
+// histogramBucket is shared across all histogram handlers.
+type histogramBucket struct {
+	T    float64 `json:"t"`
+	Err  int     `json:"err"`
+	Warn int     `json:"warn"`
+	Info int     `json:"info"`
+}
+
+// histogramResult converts a bucket map into the final JSON response format.
+func histogramResult(tlMap map[int][3]int, since, until, width float64, bucketsN int) ([]histogramBucket, int) {
+	out := make([]histogramBucket, bucketsN)
+	var total int
+	for n := 0; n < bucketsN; n++ {
+		vals := tlMap[n]
+		out[n] = histogramBucket{T: since + float64(n)*width, Err: vals[0], Warn: vals[1], Info: vals[2]}
+		total += vals[0] + vals[1] + vals[2]
+	}
+	return out, total
 }
 
 func (s *APIServer) handleHistogram(w http.ResponseWriter, r *http.Request) {
@@ -1451,82 +3054,92 @@ func (s *APIServer) handleHistogram(w http.ResponseWriter, r *http.Request) {
 	}
 	width := (until - since) / float64(bucketsN)
 
-	where, _ := s.buildWhere(p)
-	// Remove non-log filters from where
-	_ = where
-
-	sql := fmt.Sprintf(
-		"SELECT FLOOR((logs.received_at - $1) / $2)::int AS b, "+
-			"SUM(CASE WHEN severity<=3 THEN 1 ELSE 0 END) e, "+
-			"SUM(CASE WHEN severity=4 THEN 1 ELSE 0 END) w, "+
-			"SUM(CASE WHEN severity>=5 THEN 1 ELSE 0 END) i "+
-			"FROM logs WHERE received_at >= $3 AND received_at <= $4")
-	params2 := []interface{}{since, width, since, until}
-
-	// add filters
-	wIdx := 5
-	if p["host"] != "" {
-		sql += fmt.Sprintf(" AND host=$%d", wIdx)
-		params2 = append(params2, p["host"])
-		wIdx++
+	// same filter set as the legacy raw/agg paths
+	var filters []string
+	if h := p["host"]; h != "" {
+		filters = append(filters, `host:"`+lqlEscape(h)+`"`)
 	}
-	if p["app"] != "" {
-		sql += fmt.Sprintf(" AND app=$%d", wIdx)
-		params2 = append(params2, p["app"])
-		wIdx++
+	if a := p["app"]; a != "" {
+		filters = append(filters, `app:"`+lqlEscape(a)+`"`)
 	}
-	if p["severity"] != "" {
-		sevs := strings.Split(p["severity"], ",")
-		ph := make([]string, 0, len(sevs))
-		for _, s := range sevs {
-			s = strings.TrimSpace(s)
-			if s != "" {
-				ph = append(ph, fmt.Sprintf("$%d", wIdx))
-				v, _ := strconv.Atoi(s)
-				params2 = append(params2, v)
-				wIdx++
+	if sev := p["severity"]; sev != "" {
+		var or []string
+		for _, x := range strings.Split(sev, ",") {
+			x = strings.TrimSpace(x)
+			if x == "" {
+				continue
 			}
+			v, err := strconv.Atoi(x)
+			if err != nil {
+				v = 0
+			}
+			or = append(or, "severity:"+strconv.Itoa(v))
 		}
-		if len(ph) > 0 {
-			sql += " AND severity IN (" + strings.Join(ph, ",") + ")"
+		if len(or) > 0 {
+			filters = append(filters, "("+strings.Join(or, " OR ")+")")
 		}
 	}
-	if p["facility"] != "" {
-		sql += fmt.Sprintf(" AND facility=$%d", wIdx)
-		v, _ := strconv.Atoi(p["facility"])
-		params2 = append(params2, v)
-		wIdx++
+	if q := p["q"]; q != "" {
+		filters = append(filters, lqlRegexContains(q))
 	}
-	sql += " GROUP BY b"
+	if fac := p["facility"]; fac != "" {
+		v, err := strconv.Atoi(fac)
+		if err != nil {
+			v = 0
+		}
+		filters = append(filters, "facility:"+strconv.Itoa(v))
+	}
 
-	rows, err := s.db.pool.Query(ctx, sql, params2...)
-	if err != nil {
+	// Bucket on the legacy grid: b = floor((received_at - since) / width).
+	// `offset = -since` anchors the _time buckets to `since` exactly.
+	stepNs := int64(width * 1e9)
+	if stepNs < 1 {
+		stepNs = 1
+	}
+	offNs := -int64(since * 1e9)
+	qStr := strings.TrimSpace(lqlStar(strings.Join(filters, " ")) +
+		" _time:>=" + lqlTime(since) + " _time:<=" + lqlTime(until) +
+		fmt.Sprintf(" | stats by (_time:%dns offset %dns, severity) count()", stepNs, offNs))
+
+	tlMap := make(map[int][3]int)
+	var mu sync.Mutex
+	if err := s.db.runQuery(ctx, qStr, func(blk *logstorage.DataBlock) {
+		tC := blk.GetColumnByName("_time")
+		sevC := blk.GetColumnByName("severity")
+		cntC := blk.GetColumnByName("count(*)")
+		if cntC == nil {
+			cntC = blk.GetColumnByName("count()")
+		}
+		if tC == nil || sevC == nil || cntC == nil {
+			return
+		}
+		for i := range tC.Values {
+			ts, err := time.Parse(time.RFC3339Nano, tC.Values[i])
+			if err != nil {
+				continue
+			}
+			sev, err := strconv.Atoi(sevC.Values[i])
+			if err != nil {
+				continue
+			}
+			v, _ := strconv.Atoi(cntC.Values[i])
+			tsSec := float64(ts.UnixNano()) / 1e9
+			b := int(math.Round((tsSec - since) / width))
+			if b < 0 || b >= bucketsN {
+				continue
+			}
+			mu.Lock()
+			cur := tlMap[b]
+			cur[sevBand(sev)] += v
+			tlMap[b] = cur
+			mu.Unlock()
+		}
+	}); err != nil {
 		s.errResp(w, err.Error(), 500)
 		return
 	}
-	defer rows.Close()
 
-	type hBucket struct {
-		T    float64 `json:"t"`
-		Err  int     `json:"err"`
-		Warn int     `json:"warn"`
-		Info int     `json:"info"`
-	}
-	tlMap := make(map[int][3]int)
-	for rows.Next() {
-		var b int
-		var e, wi, inf int
-		rows.Scan(&b, &e, &wi, &inf)
-		tlMap[b] = [3]int{e, wi, inf}
-	}
-
-	var out []hBucket
-	var total int
-	for n := 0; n < bucketsN; n++ {
-		vals := tlMap[n]
-		out = append(out, hBucket{T: since + float64(n)*width, Err: vals[0], Warn: vals[1], Info: vals[2]})
-		total += vals[0] + vals[1] + vals[2]
-	}
+	out, total := histogramResult(tlMap, since, until, width, bucketsN)
 	s.jsonResp(w, map[string]interface{}{
 		"since": since, "until": until, "width": width, "buckets": out, "total": total,
 	})
@@ -1536,32 +3149,43 @@ func (s *APIServer) handlePulse(w http.ResponseWriter, r *http.Request) {
 	ctx := context.Background()
 	now := time.Now().Unix()
 
-	rows, err := s.db.pool.Query(ctx,
-		`SELECT FLOOR(received_at)::int s,
-		 SUM(CASE WHEN severity<=3 THEN 1 ELSE 0 END) e,
-		 SUM(CASE WHEN severity=4 THEN 1 ELSE 0 END) w,
-		 SUM(CASE WHEN severity>=5 THEN 1 ELSE 0 END) i
-		 FROM logs WHERE received_at >= $1 GROUP BY s`, now-59)
-	if err != nil {
+	qStr := "_time:>=" + lqlTime(float64(now-59)) + " | stats by (_time:1s, severity) count()"
+	tMap := make(map[int64][3]int)
+	var mu sync.Mutex
+	if err := s.db.runQuery(ctx, qStr, func(blk *logstorage.DataBlock) {
+		tC := blk.GetColumnByName("_time")
+		sevC := blk.GetColumnByName("severity")
+		cntC := blk.GetColumnByName("count(*)")
+		if cntC == nil {
+			cntC = blk.GetColumnByName("count()")
+		}
+		if tC == nil || sevC == nil || cntC == nil {
+			return
+		}
+		for i := range tC.Values {
+			ts, err := time.Parse(time.RFC3339Nano, tC.Values[i])
+			if err != nil {
+				continue
+			}
+			sev, err := strconv.Atoi(sevC.Values[i])
+			if err != nil {
+				continue
+			}
+			v, _ := strconv.Atoi(cntC.Values[i])
+			mu.Lock()
+			cur := tMap[ts.Unix()]
+			cur[sevBand(sev)] += v
+			tMap[ts.Unix()] = cur
+			mu.Unlock()
+		}
+	}); err != nil {
 		s.errResp(w, err.Error(), 500)
 		return
-	}
-	defer rows.Close()
-
-	type pulseSec struct {
-		Values [3]int `json:"values"`
-	}
-	tMap := make(map[int][3]int)
-	for rows.Next() {
-		var s int
-		var e, w, i int
-		rows.Scan(&s, &e, &w, &i)
-		tMap[s] = [3]int{e, w, i}
 	}
 
 	var result [][3]int
 	for t := now - 59; t <= now; t++ {
-		if v, ok := tMap[int(t)]; ok {
+		if v, ok := tMap[t]; ok {
 			result = append(result, v)
 		} else {
 			result = append(result, [3]int{0, 0, 0})
@@ -1570,12 +3194,22 @@ func (s *APIServer) handlePulse(w http.ResponseWriter, r *http.Request) {
 	s.jsonResp(w, result)
 }
 
+// noWriteTimeout exempts a long-lived response (SSE session, streaming
+// export download, slow maintenance job) from the server-wide WriteTimeout.
+// net/http sets that deadline once when the request starts, so any handler
+// running longer than WriteTimeout would be severed mid-stream even while
+// actively writing (SSE pings every 15s do not refresh it).
+func noWriteTimeout(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+}
+
 func (s *APIServer) handleStream(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming not supported", 500)
 		return
 	}
+	noWriteTimeout(w)
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
@@ -1614,36 +3248,74 @@ func (s *APIServer) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *APIServer) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
-	ctx := context.Background()
-	getSetting := func(key, def string) string {
-		var v string
-		err := s.db.pool.QueryRow(ctx, "SELECT value FROM settings WHERE key=$1", key).Scan(&v)
-		if err != nil {
-			return def
+// dirSize sums the sizes of all files below path (data dir usage).
+func dirSize(path string) int64 {
+	var n int64
+	_ = filepath.Walk(path, func(_ string, info os.FileInfo, err error) error {
+		if err == nil && info != nil && !info.IsDir() {
+			n += info.Size()
 		}
-		return v
+		return nil
+	})
+	return n
+}
+
+func (s *APIServer) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
+	getSetting := func(key, def string) string {
+		return s.db.meta.GetSetting(key, def)
 	}
 	fwdStats := s.forwarder.Stats()
+	dbBytes := dirSize(s.db.cfg.DataDir)
+
+	// disk usage
+	disk := map[string]int64{"total": 0, "free": 0, "used": 0}
+	if total, free, err := getDiskUsage("/data"); err == nil {
+		disk["total"] = total
+		disk["free"] = free
+		disk["used"] = total - free
+	} else if total, free, err := getDiskUsage("."); err == nil {
+		disk["total"] = total
+		disk["free"] = free
+		disk["used"] = total - free
+	}
+
+	retDays := s.db.cfg.RetentionDays
+	if v := getSetting("retention_days", ""); v != "" {
+		if d, err := strconv.Atoi(v); err == nil && d > 0 {
+			retDays = d
+		}
+	}
+	fwdPort := 514
+	if v := getSetting("forward_port", ""); v != "" {
+		if p, err := strconv.Atoi(v); err == nil && p > 0 {
+			fwdPort = p
+		}
+	}
+	fwdMinSev := 7
+	if v := getSetting("forward_min_severity", ""); v != "" {
+		if s, err := strconv.Atoi(v); err == nil && s >= 0 && s <= 7 {
+			fwdMinSev = s
+		}
+	}
 	s.jsonResp(w, map[string]interface{}{
-		"retention_days":       s.db.cfg.RetentionDays,
-		"compress_after_days":  0,
-		"db_bytes":             0,
-		"disk":                 map[string]int{"total": 0, "free": 0, "used": 0},
-		"fts":                  false,
-		"allow_cidrs":          getSetting("allow_cidrs", ""),
-		"rejected":             s.db.rejected,
-		"theme":                getSetting("theme", "dark"),
+		"retention_days":      retDays,
+		"compress_after_days": func() int { v, _ := strconv.Atoi(getSetting("compress_after_days", "0")); return v }(),
+		"db_bytes":            dbBytes,
+		"disk":                disk,
+		"fts":                 false,
+		"allow_cidrs":         getSetting("allow_cidrs", ""),
+		"rejected":            s.db.rejected,
+		"theme":               getSetting("theme", "dark"),
 		"forward": map[string]interface{}{
-			"enabled":        getSetting("forward_enabled", "0") == "1",
-			"host":           getSetting("forward_host", ""),
-			"port":           514,
-			"proto":          getSetting("forward_proto", "udp"),
-			"min_severity":   7,
-			"sent":           fwdStats["sent"],
-			"dropped":        fwdStats["dropped"],
-			"queue":          fwdStats["queue"],
-			"last_error":     fwdStats["last_error"],
+			"enabled":      getSetting("forward_enabled", "0") == "1",
+			"host":         getSetting("forward_host", ""),
+			"port":         fwdPort,
+			"proto":        getSetting("forward_proto", "udp"),
+			"min_severity": fwdMinSev,
+			"sent":         fwdStats["sent"],
+			"dropped":      fwdStats["dropped"],
+			"queue":        fwdStats["queue"],
+			"last_error":   fwdStats["last_error"],
 		},
 		"tz":          getSetting("tz", ""),
 		"time_format": getSetting("time_format", "24"),
@@ -1652,20 +3324,31 @@ func (s *APIServer) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *APIServer) handleSettingsPost(w http.ResponseWriter, r *http.Request) {
-	ctx := context.Background()
 	body := s.readBody(r)
 
 	setSetting := func(key, val string) {
-		s.db.pool.Exec(ctx,
-			`INSERT INTO settings (key,value) VALUES ($1,$2)
-			 ON CONFLICT (key) DO UPDATE SET value=excluded.value`, key, val)
-	}
-
-	for _, key := range []string{"retention_days", "compress_after_days", "forward_port", "forward_min_severity"} {
-		if v, ok := body[key]; ok {
-			setSetting(key, fmt.Sprintf("%v", v))
+		if err := s.db.meta.SetSetting(key, val); err != nil {
+			log.Printf("set setting %s: %v", key, err)
 		}
 	}
+
+	clampInt := func(key string, lo, hi int) {
+		if v, ok := body[key]; ok {
+			n := int(v.(float64))
+			if n < lo {
+				n = lo
+			} else if n > hi {
+				n = hi
+			}
+			setSetting(key, strconv.Itoa(n))
+		}
+	}
+
+	clampInt("retention_days", 1, 3650)
+	clampInt("compress_after_days", 0, 3650)
+	clampInt("forward_port", 1, 65535)
+	clampInt("forward_min_severity", 0, 7)
+
 	for _, key := range []string{"tz", "time_format", "date_format", "theme", "allow_cidrs",
 		"forward_host", "forward_proto", "forward_enabled"} {
 		if v, ok := body[key]; ok {
@@ -1678,40 +3361,45 @@ func (s *APIServer) handleSettingsPost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// apply forwarder config
-	fwdHost := getSettingFromDB(ctx, s.db.pool, "forward_host", "")
+	fwdHost := s.db.meta.GetSetting("forward_host", "")
 	fwdPort := 514
-	if v := getSettingFromDB(ctx, s.db.pool, "forward_port", "514"); v != "" {
+	if v := s.db.meta.GetSetting("forward_port", "514"); v != "" {
 		fwdPort, _ = strconv.Atoi(v)
 	}
+	fwdMinSev := 7
+	if v := s.db.meta.GetSetting("forward_min_severity", "7"); v != "" {
+		fwdMinSev, _ = strconv.Atoi(v)
+	}
 	s.forwarder.Configure(
-		getSettingFromDB(ctx, s.db.pool, "forward_enabled", "0") == "1",
+		s.db.meta.GetSetting("forward_enabled", "0") == "1",
 		fwdHost, fwdPort,
-		getSettingFromDB(ctx, s.db.pool, "forward_proto", "udp"),
-		7,
+		s.db.meta.GetSetting("forward_proto", "udp"),
+		fwdMinSev,
 	)
+
+	// apply retention_days at runtime
+	if v := s.db.meta.GetSetting("retention_days", ""); v != "" {
+		if d, err := strconv.Atoi(v); err == nil && d > 0 {
+			s.db.cfg.RetentionDays = d
+		}
+	}
+
+	// reload allow_cidrs at runtime
+	s.db.loadAllowCIDRs()
 
 	s.handleSettingsGet(w, r)
 }
 
 func (s *APIServer) handleHostRetention(w http.ResponseWriter, r *http.Request) {
-	ctx := context.Background()
-	rows, _ := s.db.pool.Query(ctx, "SELECT host, days FROM host_retention ORDER BY host")
-	defer rows.Close()
-	type hr struct {
-		Host string `json:"host"`
-		Days int    `json:"days"`
-	}
-	var result []hr
-	for rows.Next() {
-		var h hr
-		rows.Scan(&h.Host, &h.Days)
-		result = append(result, h)
+	result, err := s.db.meta.HostRetentionList()
+	if err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
 	}
 	s.jsonResp(w, result)
 }
 
 func (s *APIServer) handleHostRetentionSet(w http.ResponseWriter, r *http.Request) {
-	ctx := context.Background()
 	body := s.readBody(r)
 	host, _ := body["host"].(string)
 	days, _ := body["days"].(float64)
@@ -1719,38 +3407,32 @@ func (s *APIServer) handleHostRetentionSet(w http.ResponseWriter, r *http.Reques
 		s.errResp(w, "host and days are required", 400)
 		return
 	}
-	s.db.pool.Exec(ctx,
-		`INSERT INTO host_retention (host,days) VALUES ($1,$2)
-		 ON CONFLICT (host) DO UPDATE SET days=excluded.days`, host, int(days))
+	if err := s.db.meta.HostRetentionSet(host, int(days)); err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
+	}
 	s.jsonResp(w, map[string]interface{}{"ok": true})
 }
 
 func (s *APIServer) handleHostRetentionDelete(w http.ResponseWriter, r *http.Request) {
-	ctx := context.Background()
 	host := r.URL.Query().Get("host")
-	s.db.pool.Exec(ctx, "DELETE FROM host_retention WHERE host=$1", host)
+	if err := s.db.meta.HostRetentionDelete(host); err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
+	}
 	s.jsonResp(w, map[string]interface{}{"ok": true})
 }
 
 func (s *APIServer) handleSevRetention(w http.ResponseWriter, r *http.Request) {
-	ctx := context.Background()
-	rows, _ := s.db.pool.Query(ctx, "SELECT severity, days FROM severity_retention ORDER BY severity")
-	defer rows.Close()
-	type sr struct {
-		Severity int `json:"severity"`
-		Days     int `json:"days"`
-	}
-	var result []sr
-	for rows.Next() {
-		var s sr
-		rows.Scan(&s.Severity, &s.Days)
-		result = append(result, s)
+	result, err := s.db.meta.SevRetentionList()
+	if err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
 	}
 	s.jsonResp(w, result)
 }
 
 func (s *APIServer) handleSevRetentionSet(w http.ResponseWriter, r *http.Request) {
-	ctx := context.Background()
 	body := s.readBody(r)
 	sev, _ := body["severity"].(float64)
 	days, _ := body["days"].(float64)
@@ -1758,45 +3440,102 @@ func (s *APIServer) handleSevRetentionSet(w http.ResponseWriter, r *http.Request
 		s.errResp(w, "severity and days are required", 400)
 		return
 	}
-	s.db.pool.Exec(ctx,
-		`INSERT INTO severity_retention (severity,days) VALUES ($1,$2)
-		 ON CONFLICT (severity) DO UPDATE SET days=excluded.days`, int(sev), int(days))
+	if err := s.db.meta.SevRetentionSet(int(sev), int(days)); err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
+	}
 	s.jsonResp(w, map[string]interface{}{"ok": true})
 }
 
 func (s *APIServer) handleSevRetentionDelete(w http.ResponseWriter, r *http.Request) {
-	ctx := context.Background()
 	sev := r.URL.Query().Get("severity")
-	s.db.pool.Exec(ctx, "DELETE FROM severity_retention WHERE severity=$1", sev)
+	sevInt, err := strconv.Atoi(sev)
+	if err != nil {
+		s.errResp(w, "invalid severity", 400)
+		return
+	}
+	if err := s.db.meta.SevRetentionDelete(sevInt); err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
+	}
+	s.jsonResp(w, map[string]interface{}{"ok": true})
+}
+
+func (s *APIServer) handleSevFilterGet(w http.ResponseWriter, r *http.Request) {
+	result, err := s.db.meta.SevFilterList()
+	if err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
+	}
+	for i := range result {
+		if result[i].Severities == nil {
+			result[i].Severities = []int{}
+		}
+	}
+	s.jsonResp(w, result)
+}
+
+func (s *APIServer) handleSevFilterSet(w http.ResponseWriter, r *http.Request) {
+	body := s.readBody(r)
+	host, _ := body["host"].(string)
+	if host == "" {
+		s.jsonResp(w, map[string]interface{}{"ok": true, "deleted": 0})
+		return
+	}
+	rawSevs, _ := body["severities"].([]interface{})
+	sevs := []int{}
+	for _, v := range rawSevs {
+		if f, ok := v.(float64); ok {
+			sevs = append(sevs, int(f))
+		}
+	}
+	if err := s.db.meta.SevFilterSet(host, sevs); err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
+	}
+	s.db.loadSevFilters()
+	s.jsonResp(w, map[string]interface{}{"ok": true})
+}
+
+func (s *APIServer) handleSevFilterDelete(w http.ResponseWriter, r *http.Request) {
+	host := r.URL.Query().Get("host")
+	if err := s.db.meta.SevFilterDelete(host); err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
+	}
+	s.db.loadSevFilters()
 	s.jsonResp(w, map[string]interface{}{"ok": true})
 }
 
 func (s *APIServer) handleRulesGet(w http.ResponseWriter, r *http.Request) {
-	ctx := context.Background()
-	rows, _ := s.db.pool.Query(ctx, "SELECT * FROM rules ORDER BY id DESC")
-	defer rows.Close()
-	type ruleJSON struct {
-		ID           int     `json:"id"`
-		Name         string  `json:"name"`
-		Enabled      int     `json:"enabled"`
-		Pattern      string  `json:"pattern"`
-		IsRegex      int     `json:"is_regex"`
-		MaxSeverity  int     `json:"max_severity"`
-		Host         string  `json:"host"`
-		App          string  `json:"app"`
-		CreatedAt    float64 `json:"created_at"`
+	rules, err := s.db.meta.RulesList()
+	if err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
 	}
-	var result []ruleJSON
-	for rows.Next() {
-		var r ruleJSON
-		rows.Scan(&r.ID, &r.Name, &r.Enabled, &r.Pattern, &r.IsRegex, &r.MaxSeverity, &r.Host, &r.App, &r.CreatedAt)
-		result = append(result, r)
+	type ruleJSON struct {
+		ID          int     `json:"id"`
+		Name        string  `json:"name"`
+		Enabled     int     `json:"enabled"`
+		Pattern     string  `json:"pattern"`
+		IsRegex     int     `json:"is_regex"`
+		MaxSeverity int     `json:"max_severity"`
+		Host        string  `json:"host"`
+		App         string  `json:"app"`
+		CreatedAt   float64 `json:"created_at"`
+	}
+	result := make([]ruleJSON, 0, len(rules))
+	for _, rr := range rules {
+		result = append(result, ruleJSON{
+			ID: rr.ID, Name: rr.Name, Enabled: rr.Enabled, Pattern: rr.Pattern,
+			IsRegex: rr.IsRegex, MaxSeverity: rr.MaxSeverity, Host: rr.Host,
+			App: rr.App, CreatedAt: rr.CreatedAt,
+		})
 	}
 	s.jsonResp(w, result)
 }
 
 func (s *APIServer) handleRuleCreate(w http.ResponseWriter, r *http.Request) {
-	ctx := context.Background()
 	body := s.readBody(r)
 	name, _ := body["name"].(string)
 	if name == "" {
@@ -1816,72 +3555,73 @@ func (s *APIServer) handleRuleCreate(w http.ResponseWriter, r *http.Request) {
 	host, _ := body["host"].(string)
 	app, _ := body["app"].(string)
 
-	s.db.pool.Exec(ctx,
-		`INSERT INTO rules (name,enabled,pattern,is_regex,max_severity,host,app,created_at)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-		name, enabled, pattern, isRegex, int(maxSev), host, app, float64(time.Now().Unix()))
-	s.db.reloadRules(ctx)
+	if _, err := s.db.meta.RulesAdd(rule{
+		Name: name, Enabled: enabled, Pattern: pattern, IsRegex: isRegex,
+		MaxSeverity: int(maxSev), Host: host, App: app,
+		CreatedAt: float64(time.Now().Unix()),
+	}); err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
+	}
+	s.db.reloadRules(context.Background())
 	s.jsonResp(w, map[string]interface{}{"ok": true})
 }
 
 func (s *APIServer) handleRuleDelete(w http.ResponseWriter, r *http.Request, path string) {
 	rid := strings.TrimPrefix(path, "/api/rules/")
-	ctx := context.Background()
-	s.db.pool.Exec(ctx, "DELETE FROM rules WHERE id=$1", rid)
-	s.db.reloadRules(ctx)
+	if err := s.db.meta.RulesDelete(rid); err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
+	}
+	s.db.reloadRules(context.Background())
 	s.jsonResp(w, map[string]interface{}{"ok": true})
 }
 
 func (s *APIServer) handleAlertsGet(w http.ResponseWriter, r *http.Request) {
-	ctx := context.Background()
-	rows, _ := s.db.pool.Query(ctx, "SELECT * FROM alerts ORDER BY id DESC LIMIT 200")
-	defer rows.Close()
-	type alertJSON struct {
-		ID        int64   `json:"id"`
-		RuleID    int     `json:"rule_id"`
-		RuleName  string  `json:"rule_name"`
-		LogID     int64   `json:"log_id"`
-		Host      string  `json:"host"`
-		Severity  int     `json:"severity"`
-		Message   string  `json:"message"`
-		CreatedAt float64 `json:"created_at"`
-		Acked     int     `json:"acked"`
-	}
-	var result []alertJSON
-	for rows.Next() {
-		var a alertJSON
-		rows.Scan(&a.ID, &a.RuleID, &a.RuleName, &a.LogID, &a.Host, &a.Severity, &a.Message, &a.CreatedAt, &a.Acked)
-		result = append(result, a)
+	result, err := s.db.meta.AlertsList(200)
+	if err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
 	}
 	s.jsonResp(w, result)
 }
 
 func (s *APIServer) handleAlertsAck(w http.ResponseWriter, r *http.Request) {
-	ctx := context.Background()
-	s.db.pool.Exec(ctx, "UPDATE alerts SET acked=1 WHERE acked=0")
+	if err := s.db.meta.AlertsAckAll(); err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
+	}
+	s.jsonResp(w, map[string]interface{}{"ok": true})
+}
+
+func (s *APIServer) handleAlertAckOne(w http.ResponseWriter, r *http.Request, path string) {
+	id := strings.TrimPrefix(path, "/api/alerts/ack/")
+	if err := s.db.meta.AlertsAck(id); err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
+	}
 	s.jsonResp(w, map[string]interface{}{"ok": true})
 }
 
 func (s *APIServer) handleViewsGet(w http.ResponseWriter, r *http.Request) {
-	ctx := context.Background()
-	rows, _ := s.db.pool.Query(ctx, "SELECT id, name, hash FROM saved_views ORDER BY name")
-	defer rows.Close()
+	views, err := s.db.meta.ViewsList()
+	if err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
+	}
 	type view struct {
 		ID   int    `json:"id"`
 		Name string `json:"name"`
 		Hash string `json:"hash"`
 	}
-	var result []view
-	for rows.Next() {
-		var v view
-		rows.Scan(&v.ID, &v.Name, &v.Hash)
-		result = append(result, v)
+	result := make([]view, 0, len(views))
+	for _, v := range views {
+		result = append(result, view{ID: int(v.ID), Name: v.Name, Hash: v.Hash})
 	}
 	s.jsonResp(w, result)
 }
 
 func (s *APIServer) handleViewCreate(w http.ResponseWriter, r *http.Request) {
-	ctx := context.Background()
 	body := s.readBody(r)
 	name, _ := body["name"].(string)
 	hash, _ := body["hash"].(string)
@@ -1895,55 +3635,91 @@ func (s *APIServer) handleViewCreate(w http.ResponseWriter, r *http.Request) {
 	if len(hash) > 500 {
 		hash = hash[:500]
 	}
-	s.db.pool.Exec(ctx,
-		`INSERT INTO saved_views (name,hash,created_at) VALUES ($1,$2,$3)`,
-		name, hash, float64(time.Now().Unix()))
+	if err := s.db.meta.ViewsAdd(name, hash); err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
+	}
 	s.handleViewsGet(w, r)
 }
 
 func (s *APIServer) handleViewDelete(w http.ResponseWriter, r *http.Request, path string) {
 	vid := strings.TrimPrefix(path, "/api/views/")
-	ctx := context.Background()
-	s.db.pool.Exec(ctx, "DELETE FROM saved_views WHERE id=$1", vid)
+	if err := s.db.meta.ViewsDelete(vid); err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
+	}
 	s.jsonResp(w, map[string]interface{}{"ok": true})
 }
 
 func (s *APIServer) handleEvents(w http.ResponseWriter, r *http.Request) {
-	ctx := context.Background()
-	rows, _ := s.db.pool.Query(ctx,
-		"SELECT created_at, source, level, message FROM service_events ORDER BY id DESC LIMIT 100")
-	defer rows.Close()
-	type evt struct {
-		CreatedAt float64 `json:"created_at"`
-		Source    string  `json:"source"`
-		Level     string  `json:"level"`
-		Message   string  `json:"message"`
-	}
-	var result []evt
-	for rows.Next() {
-		var e evt
-		rows.Scan(&e.CreatedAt, &e.Source, &e.Level, &e.Message)
-		result = append(result, e)
+	result, err := s.db.meta.EventsList(100)
+	if err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
 	}
 	s.jsonResp(w, result)
 }
 
+// waitDeleteTask blocks until the delete task is consumed or the timeout.
+func waitDeleteTask(ctx context.Context, db *Database, taskID string) {
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		active, err := db.storage.DeleteActiveTasks(ctx)
+		if err != nil {
+			return
+		}
+		found := false
+		for _, at := range active {
+			if at.TaskID == taskID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+}
+
 func (s *APIServer) handleClearLogs(w http.ResponseWriter, r *http.Request) {
+	noWriteTimeout(w)
 	ctx := context.Background()
-	s.db.pool.Exec(ctx, "DELETE FROM logs")
-	s.db.pool.Exec(ctx, "DELETE FROM alerts")
-	s.db.pool.Exec(ctx, "DELETE FROM agg_minute")
-	s.db.pool.Exec(ctx, "DELETE FROM agg_host")
-	s.db.pool.Exec(ctx, "UPDATE counters SET value=0 WHERE key='total_logs'")
+	db := s.db
+
+	// match-all filter: remove every stored row (legacy wiped the logs table)
+	f, err := logstorage.ParseFilter(`*`)
+	if err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
+	}
+	cutoff := time.Now().Add(time.Hour).UnixNano()
+	taskID := "clear-logs-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	if err := db.storage.DeleteRunTask(ctx, taskID, cutoff,
+		[]logstorage.TenantID{db.tenant}, f); err != nil {
+		log.Printf("clear logs: %v", err)
+		s.errResp(w, err.Error(), 500)
+		return
+	}
+	// legacy DELETEs were synchronous; wait so a follow-up list is empty
+	waitDeleteTask(ctx, db, taskID)
+
+	if err := db.meta.AlertsClear(); err != nil {
+		log.Printf("clear alerts: %v", err)
+	}
+	if err := db.meta.SetCounter("total_logs", 0); err != nil {
+		log.Printf("clear counter: %v", err)
+	}
 	s.jsonResp(w, map[string]interface{}{"ok": true})
 }
 
 func (s *APIServer) handleDeleteHostLogs(w http.ResponseWriter, r *http.Request) {
+	noWriteTimeout(w)
 	ctx := context.Background()
 	body := s.readBody(r)
 	host, _ := body["host"].(string)
 	if host == "" {
-		s.errResp(w, "host is required", 400)
+		s.jsonResp(w, map[string]interface{}{"ok": true, "deleted": 0})
 		return
 	}
 	var since, until interface{}
@@ -1954,195 +3730,259 @@ func (s *APIServer) handleDeleteHostLogs(w http.ResponseWriter, r *http.Request)
 		until = v
 	}
 
-	if since == nil && until == nil {
-		s.db.pool.Exec(ctx, "DELETE FROM logs WHERE host=$1", host)
-		s.db.pool.Exec(ctx, "DELETE FROM agg_minute WHERE host=$1", host)
-		s.db.pool.Exec(ctx, "DELETE FROM agg_host WHERE host=$1", host)
-	} else {
-		if since != nil {
-			s.db.pool.Exec(ctx, "DELETE FROM logs WHERE host=$1 AND received_at>=$2", host, since)
-		}
-		if until != nil {
-			s.db.pool.Exec(ctx, "DELETE FROM logs WHERE host=$1 AND received_at<=$2", host, until)
+	filter := `host:"` + lqlEscape(host) + `"`
+	cutoff := time.Now().Add(time.Hour).UnixNano()
+	if since != nil {
+		if v, err := strconv.ParseFloat(fmt.Sprintf("%v", since), 64); err == nil {
+			filter += " _time:>=" + lqlTime(v)
 		}
 	}
-	s.jsonResp(w, map[string]interface{}{"ok": true})
+	if until != nil {
+		if v, err := strconv.ParseFloat(fmt.Sprintf("%v", until), 64); err == nil {
+			filter += " _time:<=" + lqlTime(v)
+			cutoff = int64(v * 1e9)
+		}
+	}
+
+	nDel := int(s.db.countQuery(ctx, filter))
+
+	f, err := logstorage.ParseFilter(filter)
+	if err != nil {
+		s.errResp(w, err.Error(), 500)
+		return
+	}
+	taskID := "delete-host-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	if err := s.db.storage.DeleteRunTask(ctx, taskID, cutoff,
+		[]logstorage.TenantID{s.db.tenant}, f); err != nil {
+		log.Printf("delete host logs: %v", err)
+		s.errResp(w, err.Error(), 500)
+		return
+	}
+	waitDeleteTask(ctx, s.db, taskID)
+
+	if nDel > 0 {
+		if err := s.db.meta.IncCounter("total_logs", -int64(nDel)); err != nil {
+			log.Printf("total_logs counter: %v", err)
+		}
+	}
+	s.jsonResp(w, map[string]interface{}{"ok": true, "deleted": nDel})
 }
 
 func (s *APIServer) handleRebuildStats(w http.ResponseWriter, r *http.Request) {
+	db := s.db
+	db.bgWG.Add(1)
 	go func() {
+		defer db.bgWG.Done()
 		ctx := context.Background()
-		s.db.pool.Exec(ctx, "DELETE FROM agg_minute")
-		s.db.pool.Exec(ctx, "DELETE FROM agg_host")
-		s.db.pool.Exec(ctx, "UPDATE counters SET value=0 WHERE key='total_logs'")
+		total := db.countQuery(ctx, `*`)
+		if err := db.meta.SetCounter("total_logs", total); err != nil {
+			log.Printf("agg-rebuild: %v", err)
+			return
+		}
+		log.Printf("agg-rebuild: completed, total logs: %d", total)
 	}()
 	s.jsonResp(w, map[string]interface{}{"ok": true, "note": "rebuild running in background"})
 }
 
+// handleBackup runs an online backup (POST): quiesces intake briefly,
+// snapshots storage, copies everything to <DataDir>/backups/<ts>/ while
+// ingest and queries stay online, and returns the manifest. Slow copies can
+// exceed the server-wide WriteTimeout, hence noWriteTimeout.
+func (s *APIServer) handleBackup(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		s.errResp(w, "POST required", 405)
+		return
+	}
+	noWriteTimeout(w)
+	m, err := s.db.backup()
+	if err != nil {
+		if errors.Is(err, errBackupBusy) {
+			s.errResp(w, err.Error(), 409)
+			return
+		}
+		s.errResp(w, err.Error(), 500)
+		return
+	}
+	s.jsonResp(w, m)
+}
+
+var sevNames = [8]string{"emerg", "alert", "crit", "err", "warning", "notice", "info", "debug"}
+
+func sevName(s int) string {
+	if s >= 0 && s < 8 {
+		return sevNames[s]
+	}
+	return "unknown"
+}
+
+// handleExport streams matching entries as a file download in the requested
+// format (csv|json|txt, default csv). The query ends with `| sort by (id) asc`;
+// that pipe buffers internally and then emits blocks from a single goroutine in
+// global order, so rows are written as they arrive — the full result is never
+// held in this process. Optional `limit` caps the row count. Filters are the
+// standard buildLQL params (q/severity/facility/host/app/since/until).
 func (s *APIServer) handleExport(w http.ResponseWriter, r *http.Request) {
-	ctx := context.Background()
+	noWriteTimeout(w)
+	ctx := r.Context() // stop scanning as soon as the client disconnects
 	p := s.qs(r)
 	format := p["format"]
 	if format == "" {
 		format = "csv"
 	}
 
-	where, params := s.buildWhere(p)
-	sql := "SELECT id,received_at,ts,host,app,procid,facility,severity,proto,src_ip,message FROM logs"
-	if len(where) > 0 {
-		sql += " WHERE " + strings.Join(where, " AND ")
+	sortClause := " | sort by (id) asc"
+	if lim, err := strconv.Atoi(p["limit"]); err == nil && lim > 0 {
+		sortClause += " limit " + strconv.Itoa(lim)
 	}
-	sql += " ORDER BY id ASC"
+	qStr := strings.TrimSpace(lqlStar(buildLQL(p)) + sortClause + " | fields " + logColumns)
 
-	rows, err := s.db.pool.Query(ctx, sql, params...)
-	if err != nil {
-		s.errResp(w, err.Error(), 500)
-		return
+	var (
+		mu      sync.Mutex
+		started bool
+		buf     *bufio.Writer
+		cw      *csv.Writer
+		jsonN   int
+	)
+
+	// Headers are deferred until the query proves it can run, so failures
+	// before the first row still return a proper 500.
+	begin := func() {
+		started = true
+		w.Header().Set("Content-Disposition",
+			`attachment; filename="`+exportFilename(p, format)+`"`)
+		buf = bufio.NewWriterSize(w, 64*1024)
+		switch format {
+		case "csv":
+			w.Header().Set("Content-Type", "text/csv")
+			cw = csv.NewWriter(buf)
+			cw.Write([]string{"id", "received_at", "ts", "host", "app", "procid",
+				"facility", "severity", "proto", "src_ip", "message"})
+		case "json":
+			w.Header().Set("Content-Type", "application/json")
+			buf.WriteString("[\n")
+		default:
+			w.Header().Set("Content-Type", "text/plain")
+		}
 	}
-	defer rows.Close()
+	finish := func() {
+		if format == "csv" {
+			cw.Flush()
+		} else if format == "json" {
+			buf.WriteString("\n]\n")
+		}
+		buf.Flush()
+	}
 
-	if format == "csv" {
-		w.Header().Set("Content-Type", "text/csv")
-		w.Header().Set("Content-Disposition", `attachment; filename="syslog-export.csv"`)
-		cw := csv.NewWriter(w)
-		cw.Write([]string{"id", "received_at", "ts", "host", "app", "procid", "facility", "severity", "proto", "src_ip", "message"})
-		for rows.Next() {
-			var id int64
-			var receivedAt float64
-			var ts *string
-			var host, app, procid, proto, srcIP, message string
-			var facility, severity int
-			rows.Scan(&id, &receivedAt, &ts, &host, &app, &procid, &facility, &severity, &proto, &srcIP, &message)
-			tsStr := ""
-			if ts != nil {
-				tsStr = *ts
-			}
-			cw.Write([]string{strconv.FormatInt(id, 10), fmt.Sprintf("%f", receivedAt), tsStr,
-				host, app, procid, strconv.Itoa(facility), strconv.Itoa(severity), proto, srcIP, message})
+	qErr := s.db.runQuery(ctx, qStr, func(blk *logstorage.DataBlock) {
+		entries := blockEntries(blk)
+		if len(entries) == 0 {
+			return
 		}
-		cw.Flush()
-	} else if format == "json" {
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Content-Disposition", `attachment; filename="syslog-export.json"`)
-		w.Write([]byte("[\n"))
-		first := true
-		for rows.Next() {
-			var e logEntry
-			rows.Scan(&e.ID, &e.ReceivedAt, &e.Ts, &e.Host, &e.App, &e.Procid,
-				&e.Facility, &e.Severity, &e.Proto, &e.SrcIP, &e.Message)
-			if !first {
-				w.Write([]byte(",\n"))
-			}
-			first = false
-			data, _ := json.Marshal(e)
-			w.Write(data)
+		mu.Lock()
+		defer mu.Unlock()
+		if !started {
+			begin()
 		}
-		w.Write([]byte("\n]\n"))
-	} else {
-		w.Header().Set("Content-Type", "text/plain")
-		w.Header().Set("Content-Disposition", `attachment; filename="syslog-export.log"`)
-		for rows.Next() {
-			var e logEntry
-			rows.Scan(&e.ID, &e.ReceivedAt, &e.Ts, &e.Host, &e.App, &e.Procid,
-				&e.Facility, &e.Severity, &e.Proto, &e.SrcIP, &e.Message)
-			fmt.Fprintf(w, "%s %s %s: %s\n", e.Host, e.App, e.Message)
+		for i := range entries {
+			e := &entries[i]
+			switch format {
+			case "csv":
+				tsStr := ""
+				if e.Ts != nil {
+					tsStr = *e.Ts
+				}
+				cw.Write([]string{strconv.FormatInt(e.ID, 10),
+					strconv.FormatFloat(e.ReceivedAt, 'f', -1, 64), tsStr,
+					e.Host, e.App, e.Procid, strconv.Itoa(e.Facility),
+					strconv.Itoa(e.Severity), e.Proto, e.SrcIP, e.Message})
+			case "json":
+				if jsonN > 0 {
+					buf.WriteString(",\n")
+				}
+				data, _ := json.Marshal(e)
+				buf.Write(data)
+				jsonN++
+			default:
+				ts := ""
+				if e.Ts != nil {
+					ts = *e.Ts
+				} else {
+					ts = time.UnixMicro(int64(e.ReceivedAt * 1e6)).UTC().Format("2006-01-02T15:04:05Z")
+				}
+				fmt.Fprintf(buf, "%s %s %s %s %s\n", ts, sevName(e.Severity), e.Host, e.App, e.Message)
+			}
+		}
+		buf.Flush() // per block: keep the response memory flat
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if qErr == nil || started {
+		if !started {
+			begin() // zero matches: well-formed empty payload
+		}
+		finish()
+	}
+	if qErr != nil {
+		if started {
+			log.Printf("export: %v", qErr) // headers sent; stream truncated
+		} else {
+			s.errResp(w, qErr.Error(), 500)
 		}
 	}
 }
 
-func (s *APIServer) buildWhere(p map[string]string) ([]string, []interface{}) {
-	var where []string
-	var params []interface{}
-	idx := 1
-
-	if q := p["q"]; q != "" {
-		where = append(where, fmt.Sprintf("message ILIKE $%d", idx))
-		params = append(params, "%"+q+"%")
-		idx++
+// exportFilename builds download names like
+// "loghall_web01_20260927-1500_20260927-1600.csv" or "loghall_all.csv".
+func exportFilename(p map[string]string, format string) string {
+	ext := "log"
+	switch format {
+	case "csv":
+		ext = "csv"
+	case "json":
+		ext = "json"
 	}
-	if sev := p["severity"]; sev != "" {
-		parts := strings.Split(sev, ",")
-		ph := make([]string, 0, len(parts))
-		for _, s := range parts {
-			s = strings.TrimSpace(s)
-			if s != "" {
-				ph = append(ph, fmt.Sprintf("$%d", idx))
-				v, _ := strconv.Atoi(s)
-				params = append(params, v)
-				idx++
-			}
-		}
-		if len(ph) > 0 {
-			where = append(where, "severity IN ("+strings.Join(ph, ",")+")")
-		}
-	}
-	if fac := p["facility"]; fac != "" {
-		where = append(where, fmt.Sprintf("facility=$%d", idx))
-		v, _ := strconv.Atoi(fac)
-		params = append(params, v)
-		idx++
-	}
+	parts := []string{"loghall"}
 	if h := p["host"]; h != "" {
-		where = append(where, fmt.Sprintf("host=$%d", idx))
-		params = append(params, h)
-		idx++
+		parts = append(parts, fileNameSanitize(h))
 	}
-	if a := p["app"]; a != "" {
-		where = append(where, fmt.Sprintf("app=$%d", idx))
-		params = append(params, a)
-		idx++
+	sv, errS := strconv.ParseFloat(p["since"], 64)
+	uv, errU := strconv.ParseFloat(p["until"], 64)
+	if errS == nil && errU == nil && uv >= sv {
+		const layout = "20060102-1504"
+		parts = append(parts,
+			time.Unix(int64(sv), 0).UTC().Format(layout)+"_"+
+				time.Unix(int64(uv), 0).UTC().Format(layout))
+	} else {
+		parts = append(parts, "all")
 	}
-	if s := p["since"]; s != "" {
-		where = append(where, fmt.Sprintf("received_at>=$%d", idx))
-		v, _ := strconv.ParseFloat(s, 64)
-		params = append(params, v)
-		idx++
-	}
-	if u := p["until"]; u != "" {
-		where = append(where, fmt.Sprintf("received_at<=$%d", idx))
-		v, _ := strconv.ParseFloat(u, 64)
-		params = append(params, v)
-		idx++
-	}
-	if bid := p["before_id"]; bid != "" {
-		where = append(where, fmt.Sprintf("id<$%d", idx))
-		v, _ := strconv.ParseInt(bid, 10, 64)
-		params = append(params, v)
-		idx++
-	}
-	return where, params
+	return strings.Join(parts, "_") + "." + ext
 }
 
-func getSettingFromDB(ctx context.Context, pool *pgxpool.Pool, key, def string) string {
-	var v string
-	err := pool.QueryRow(ctx, "SELECT value FROM settings WHERE key=$1", key).Scan(&v)
-	if err != nil {
-		return def
-	}
-	return v
+// fileNameSanitize keeps download names filesystem-safe on any OS.
+func fileNameSanitize(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z',
+			r >= '0' && r <= '9', r == '.', r == '-', r == '_':
+			return r
+		}
+		return '-'
+	}, s)
 }
 
 // ── main ──
 
 func main() {
+	// VictoriaMetrics libs (logstorage caches/sorting) call memory.Allowed(),
+	// which panics unless flags were parsed first. go test parses flags
+	// implicitly, so this only shows up in the real binary.
+	flag.Parse()
+
 	cfg := loadConfig()
 
-	fmt.Printf("loghall v%s — waiting for PostgreSQL...\n", VERSION)
-
-	// wait for pg
-	deadline := time.Now().Add(30 * time.Second)
-	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("tcp",
-			fmt.Sprintf("%s:%d", cfg.DBHost, cfg.DBPort), 2*time.Second)
-		if err == nil {
-			conn.Close()
-			break
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-
 	broadcaster := NewBroadcaster()
-	db, err := NewDatabase(cfg, broadcaster.Publish)
+	db, err := NewDatabase(cfg, broadcaster)
 	if err != nil {
 		log.Fatalf("database: %v", err)
 	}
@@ -2152,8 +3992,35 @@ func main() {
 	db.forwarder = fwd
 	db.reloadRules(context.Background())
 
+	// load forwarding config from the meta store so it works after restart
+	{
+		fwdHost := db.meta.GetSetting("forward_host", "")
+		fwdPort := 514
+		if v := db.meta.GetSetting("forward_port", "514"); v != "" {
+			fwdPort, _ = strconv.Atoi(v)
+		}
+		fwdMinSev := 7
+		if v := db.meta.GetSetting("forward_min_severity", "7"); v != "" {
+			fwdMinSev, _ = strconv.Atoi(v)
+		}
+		fwd.Configure(
+			db.meta.GetSetting("forward_enabled", "0") == "1",
+			fwdHost, fwdPort,
+			db.meta.GetSetting("forward_proto", "udp"),
+			fwdMinSev,
+		)
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	// start writer workers (needs context for graceful shutdown)
+	db.writerLoop(ctx)
+
+	_ = db.meta.EventsAdd(eventRow{
+		ts: float64(time.Now().UnixNano()) / 1e9, source: "server", level: "info",
+		message: "loghall " + buildInfo() + " started",
+	})
 
 	// start listeners
 	go runUDP(ctx, fmt.Sprintf("%s:%d", cfg.Bind, cfg.UDPPort), db)
@@ -2175,7 +4042,14 @@ func main() {
 	}
 
 	httpAddr := fmt.Sprintf("%s:%d", cfg.Bind, cfg.HTTPPort)
-	httpServer := &http.Server{Addr: httpAddr, Handler: api}
+	httpServer := &http.Server{
+		Addr:              httpAddr,
+		Handler:           api,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 	go func() {
 		log.Printf("HTTP listening on %s", httpAddr)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -2183,15 +4057,16 @@ func main() {
 		}
 	}()
 
-	fmt.Printf("loghall v%s\n", VERSION)
+	fmt.Printf("loghall %s\n", buildInfo())
 	fmt.Printf("  syslog  udp://%s:%d  tcp://%s:%d\n", cfg.Bind, cfg.UDPPort, cfg.Bind, cfg.TCPPort)
 	fmt.Printf("  web ui  http://%s:%d", cfg.Bind, cfg.HTTPPort)
 	if cfg.UIPassword != "" {
 		fmt.Print("  (basic auth enabled)")
+	} else {
+		fmt.Print("  (WARNING: UI_PASSWORD not set - UI is open to the network)")
 	}
 	fmt.Println()
-	fmt.Printf("  db      postgres://%s:%d/%s  retention=%dd\n",
-		cfg.DBHost, cfg.DBPort, cfg.DBName, cfg.RetentionDays)
+	fmt.Printf("  data    %s  retention=%dd\n", cfg.DataDir, cfg.RetentionDays)
 
 	// signal handling
 	sigCh := make(chan os.Signal, 1)
@@ -2199,5 +4074,48 @@ func main() {
 	<-sigCh
 	fmt.Println("shutting down...")
 	cancel()
-	httpServer.Shutdown(context.Background())
+	// Graceful drain: wait for queues to be processed with a timeout
+	log.Printf("draining queues... (queue=%d, alerts=%d, events=%d, fwd=%d)",
+		len(db.queue), len(db.alertChan), len(db.eventQueue), len(db.forwarder.queue))
+	drainDone := make(chan struct{})
+	go func() {
+		// Give workers time to process remaining entries. All four queues
+		// must reach zero — the forwarder queue included, otherwise enabled
+		// relaying loses its tail on every restart.
+		deadline := time.After(25 * time.Second)
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-deadline:
+				log.Printf("drain timeout: queue=%d, alerts=%d, events=%d, fwd=%d",
+					len(db.queue), len(db.alertChan), len(db.eventQueue), len(db.forwarder.queue))
+				close(drainDone)
+				return
+			case <-ticker.C:
+				if len(db.queue) == 0 && len(db.alertChan) == 0 &&
+					len(db.eventQueue) == 0 && len(db.forwarder.queue) == 0 {
+					log.Printf("drain complete: all queues empty")
+					close(drainDone)
+					return
+				}
+			}
+		}
+	}()
+	select {
+	case <-drainDone:
+	case <-time.After(30 * time.Second):
+		log.Printf("drain timeout exceeded, forcing shutdown")
+	}
+	// Bounded HTTP shutdown: a stuck connection (or a future bug) must not
+	// burn the whole docker stop grace period — after 10s remaining
+	// connections are force-closed so db.Close() always runs.
+	shStart := time.Now()
+	shCtx, shCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := httpServer.Shutdown(shCtx); err != nil {
+		log.Printf("http shutdown: %v — force closing connections", err)
+		_ = httpServer.Close()
+	}
+	shCancel()
+	log.Printf("http stopped in %s", time.Since(shStart).Round(time.Millisecond))
 }

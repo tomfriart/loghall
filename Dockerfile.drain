@@ -4,5 +4,10 @@ COPY go/drain_test/ ./
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /drain .
 
 FROM scratch
+LABEL org.opencontainers.image.title="loghall-drain" \
+      org.opencontainers.image.description="Log drain utility for loghall" \
+      org.opencontainers.image.vendor="loghall" \
+      org.opencontainers.image.icon="https://i.imgur.com/zmU6hdy.png" \
+      net.unraid.docker.icon="https://i.imgur.com/zmU6hdy.png"
 COPY --from=build /drain /drain
 ENTRYPOINT ["/drain"]

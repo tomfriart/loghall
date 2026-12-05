@@ -1,11 +1,27 @@
-FROM golang:1.23-bookworm AS build
+FROM golang:1.27-bookworm AS build
 WORKDIR /src
-COPY go/go.mod ./
+COPY go/go.mod go/go.sum ./
 COPY go/*.go ./
-RUN go mod tidy
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /loghall .
+RUN go mod download
+# Stamp build number (epoch seconds) + build datetime into the binary.
+# Lives with the build step so any source change also refreshes the stamp.
+RUN BN=$(date -u +%s) && BD=$(date -u +%Y-%m-%dT%H:%M:%SZ) && \
+    CGO_ENABLED=0 GOOS=linux go build \
+      -ldflags="-s -w -X main.BUILD_NUM=${BN} -X main.BUILD_DATE=${BD}" \
+      -o /loghall .
+COPY cmd/healthcheck/ /src/cmd/healthcheck/
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /healthcheck ./cmd/healthcheck/
 
-FROM scratch
+FROM debian:bookworm-slim
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=build /loghall /loghall
+COPY --from=build /healthcheck /healthcheck
+COPY static/ /static/
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD ["/healthcheck"]
+LABEL org.opencontainers.image.title="loghall" \
+      org.opencontainers.image.description="Syslog server with web UI, alerting, and forwarding" \
+      org.opencontainers.image.vendor="loghall" \
+      org.opencontainers.image.icon="https://i.imgur.com/zmU6hdy.png" \
+      net.unraid.docker.icon="https://i.imgur.com/zmU6hdy.png"
 EXPOSE 5514/udp 5514/tcp 8080
 ENTRYPOINT ["/loghall"]

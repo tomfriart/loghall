@@ -1,101 +1,44 @@
 services:
-  postgres:
-    image: postgres:16-alpine
-    container_name: loghall-pg
-    restart: unless-stopped
-    environment:
-      POSTGRES_DB: loghall
-      POSTGRES_USER: loghall
-      POSTGRES_PASSWORD: loghall
-    volumes:
-      - loghall-pgdata:/var/lib/postgresql/data
-    # Tuned for high-throughput syslog ingestion
-    command:
-      - postgres
-      - -c
-      - shared_buffers=256MB
-      - -c
-      - effective_cache_size=512MB
-      - -c
-      - wal_buffers=64MB
-      - -c
-      - max_wal_size=4GB
-      - -c
-      - checkpoint_completion_target=0.9
-      - -c
-      - synchronous_commit=off
-      - -c
-      - fsync=off
-      - -c
-      - full_page_writes=off
-      - -c
-      - work_mem=16MB
-      - -c
-      - maintenance_work_mem=128MB
-      - -c
-      - max_connections=50
-    shm_size: 512m
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U loghall -d loghall"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-
-  loghall:
-    build: .
-    container_name: loghall-app
-    restart: unless-stopped
-    depends_on:
-      postgres:
-        condition: service_healthy
-    ports:
-      - "514:5514/udp"
-      - "514:5514/tcp"
-      - "8069:8080"
-    environment:
-      DB_HOST: postgres
-      DB_PORT: "5432"
-      DB_NAME: loghall
-      DB_USER: loghall
-      DB_PASSWORD: loghall
-      RETENTION_DAYS: "30"
-      MAX_ROWS: "0"
-
   loghall-go:
     build:
       context: .
       dockerfile: Dockerfile.go
     container_name: loghall-go
     restart: unless-stopped
-    depends_on:
-      postgres:
-        condition: service_healthy
+    # graceful shutdown drains up to ~35s (queue + forwarder flush); the
+    # default 10s would SIGKILL mid-drain and lose the tail of the queue.
+    stop_grace_period: 45s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
-      - "5514:5514/udp"
-      - "5514:5514/tcp"
-      - "8080:8080"
+      - "514:5514/udp"
+      - "514:5514/tcp"
+      - "8081:8080"
     environment:
-      DB_HOST: postgres
-      DB_PORT: "5432"
-      DB_NAME: loghall
-      DB_USER: loghall
-      DB_PASSWORD: loghall
+      DATA_DIR: /data
       RETENTION_DAYS: "30"
       SYSLOG_UDP_PORT: "5514"
       SYSLOG_TCP_PORT: "5514"
       HTTP_PORT: "8080"
       STATIC_DIR: "/static"
+      # optional: set UI_PASSWORD in .env to require basic auth on the UI
+      UI_PASSWORD: "${UI_PASSWORD:-}"
     volumes:
-      - ./app/static:/static:ro
+      - ./static:/static:ro
+      # Data directory: default is ./data next to this file (local/dev).
+      # On a NAS/Unraid host set DATA_PATH in a .env file, e.g.
+      #   DATA_PATH=/mnt/user/unNAS/Software/LoghallDB
+      #- ${DATA_PATH:-./data}:/data
+      - /mnt/user/unNAS/Software/LoghallData:/data
 
-  drain:
-    build:
-      context: .
-      dockerfile: Dockerfile.drain
-    container_name: loghall-drain
-    depends_on:
-      - loghall-go
-    network_mode: host
-
-volumes:
-  loghall-pgdata:
+ # drain:
+ #   build:
+ #     context: .
+ #     dockerfile: Dockerfile.drain
+ #   container_name: loghall-drain
+ #   depends_on:
+ #     - loghall-go
+ #   network_mode: host

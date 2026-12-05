@@ -112,13 +112,18 @@ function setHighlight(pattern) {
 }
 let hlTimer = null;
 function rehighlight() {
-  // Re-render the message cell of every visible row with the current pattern.
   for (const bodyId of ["log-body", "h-body"]) {
-    for (const tr of $(bodyId).rows) {
-      const e = state.logsById.get(+tr.dataset.id);
-      if (!e) continue;
-      const cell = tr.querySelector(".msg");
-      if (cell) cell.innerHTML = markup(e.message);
+    const body = $(bodyId);
+    if (!body) continue;
+    const rows = Array.from(body.rows);
+    for (const tr of rows) {
+      try {
+        const cell = tr.querySelector(".msg");
+        if (!cell) continue;
+        const raw = cell.dataset.raw;
+        if (raw == null) continue;
+        cell.innerHTML = markup(raw);
+      } catch {}
     }
   }
 }
@@ -145,7 +150,7 @@ function rowHtml(e) {
     <td><span class="sev-tag clickable-cell" data-cf-sev="${e.severity}" style="background:var(${s.c})">${s.n}</span></td>
     <td class="t-host clickable-cell" data-cf-host="${esc(e.host)}">${esc(e.host)}</td>
     <td class="t-app clickable-cell" data-cf-app="${esc(e.app || "")}">${esc(e.app || "-")}${e.procid ? "[" + esc(e.procid) + "]" : ""}</td>
-    <td class="msg">${markup(e.message)}</td>
+    <td class="msg" data-raw="${esc(e.message).replace(/"/g, '&quot;')}">${markup(e.message)}</td>
   </tr>`;
 }
 
@@ -222,9 +227,46 @@ function openDrawer(e) {
     </div>
     <div id="ctx-box"></div>
     <div class="f-label">Message</div><pre class="raw">${esc(e.message)}</pre>
-    ${sd ? `<div class="f-label" style="margin-top:12px">Structured data</div><pre class="raw">${esc(sd)}</pre>` : ""}
-    <div class="f-label" style="margin-top:12px">Raw</div><pre class="raw">${esc(e.raw)}</pre>`;
+    ${sd ? `<div class="f-label" style="margin-top:12px">Structured data</div><pre class="raw">${esc(sd)}</pre>` : ""}`;
   $("drawer").classList.add("open");
+}
+
+function openAlertDrawer(a) {
+  const s = SEV[a.severity] || SEV[6];
+  $("drawer-body").innerHTML = `
+    <div class="kv">
+      <span class="k">Rule</span><span class="v">${esc(a.rule_name)}</span>
+      <span class="k">Severity</span><span class="v"><span class="sev-tag" style="background:var(${s.c})">${s.n}</span> (${a.severity})</span>
+      <span class="k">Host</span><span class="v">${esc(a.host)}</span>
+      <span class="k">Time</span><span class="v">${fmtT(a.created_at)}</span>
+      <span class="k">Alert ID</span><span class="v">${a.id}</span>
+    </div>
+    <div class="btn-row" style="margin-bottom:12px">
+      <button class="btn" id="btn-alert-context">Show context (±30 s, same host)</button>
+    </div>
+    <div id="ctx-box"></div>
+    <div class="f-label">Message</div><pre class="raw">${esc(a.message)}</pre>`;
+  $("drawer").classList.add("open");
+  $("btn-alert-context").addEventListener("click", async () => {
+    const p = new URLSearchParams({ host: a.host, limit: 200 });
+    const resp = await fetch("/api/logs?" + p);
+    const { logs } = await resp.json();
+    const around = (Array.isArray(logs) ? logs : []).filter(l =>
+      l.host === a.host && Math.abs(l.received_at - a.created_at) <= 30);
+    around.sort((x, y) => x.received_at - y.received_at);
+    if (!around.length) { $("ctx-box").innerHTML = '<div style="color:var(--muted);padding:8px">No matching logs found.</div>'; return; }
+    let html = '<table class="plain"><thead><tr><th>Time</th><th>Sev</th><th>App</th><th>Message</th></tr></thead><tbody>';
+    for (const l of around) {
+      const ls = SEV[l.severity] || SEV[6];
+      const anchor = l.id === a.log_id ? ' class="ctx-anchor"' : '';
+      html += `<tr${anchor} data-log-id="${l.id}"><td class="t-time">${fmtT(l.received_at)}</td>
+        <td><span class="sev-tag" style="background:var(${ls.c})">${ls.n}</span></td>
+        <td class="t-app">${esc(l.app || "-")}</td>
+        <td class="msg">${esc(l.message)}</td></tr>`;
+    }
+    html += '</tbody></table>';
+    $("ctx-box").innerHTML = html;
+  }, { once: true });
 }
 
 /* ---------------- SSE live stream ----------------
@@ -376,6 +418,7 @@ function renderDash(s) {
   }).join("");
 
   const barList = (items, key) => {
+    if (!items || !items.length) return '<div class="bar-row" style="color:var(--muted)">no data yet</div>';
     const mx = Math.max(1, ...items.map(x => x.c));
     return items.map(x => `<div class="bar-row"><span class="nm">${esc(x[key])}</span>
       <div class="bar" style="width:${(x.c / mx * 200).toFixed(1)}px"></div>
@@ -428,17 +471,35 @@ async function refreshAlertBadge(n) {
 
 async function loadAlerts() {
   const alerts = await (await fetch("/api/alerts")).json();
-  const unacked = alerts.filter(a => !a.acked);
+  const unacked = (Array.isArray(alerts) ? alerts : []).filter(a => !a.acked);
   $("alerts-empty").hidden = unacked.length > 0;
-  $("alerts-list").innerHTML = unacked.map(a => {
-    const s = SEV[a.severity] || SEV[6];
-    return `<div class="alert-item" style="border-left-color:var(${s.c})">
-      <b>${esc(a.rule_name)}</b> — ${esc(a.message)}
-      <div class="meta">${esc(a.host)} · ${SEV[a.severity]?.n ?? a.severity} · ${fmtT(a.created_at)}</div>
-    </div>`;
-  }).join("");
+  // group by host
+  const groups = new Map();
+  for (const a of unacked) {
+    const h = a.host || "(unknown)";
+    if (!groups.has(h)) groups.set(h, []);
+    groups.get(h).push(a);
+  }
+  let html = "";
+  for (const [host, list] of groups) {
+    html += `<div class="alert-host-group">
+      <div class="alert-host-header">${esc(host)} <span class="alert-host-count">${list.length}</span></div>
+      <div class="alert-host-items" hidden>`;
+    for (const a of list) {
+      const s = SEV[a.severity] || SEV[6];
+      html += `<div class="alert-item" style="border-left-color:var(${s.c})" data-alert='${JSON.stringify({id:a.id,rule_name:a.rule_name,message:a.message,host:a.host,severity:a.severity,created_at:a.created_at}).replace(/'/g,"&#39;")}'>
+        <div class="alert-item-head"><b>${esc(a.rule_name)}</b> — ${esc(a.message)}</div>
+        <div class="alert-item-foot">
+          <span class="meta">${SEV[a.severity]?.n ?? a.severity} · ${fmtT(a.created_at)}</span>
+          <button class="btn alert-ack-btn" data-ack-alert="${a.id}">Ack</button>
+        </div>
+      </div>`;
+    }
+    html += `</div></div>`;
+  }
+  $("alerts-list").innerHTML = html;
   const rules = await (await fetch("/api/rules")).json();
-  $("rules-body").innerHTML = rules.map(r => `<tr>
+  $("rules-body").innerHTML = (Array.isArray(rules) ? rules : []).map(r => `<tr>
       <td>${esc(r.name)}</td>
       <td>${esc(r.pattern) || "<i>any</i>"}${r.is_regex ? " <span class='sev-tag' style='background:var(--sev5)'>re</span>" : ""}</td>
       <td>${SEV[r.max_severity]?.n ?? r.max_severity}</td>
@@ -450,6 +511,32 @@ async function loadAlerts() {
 }
 
 /* ---------------- settings ---------------- */
+
+async function loadSvcLog() {
+  const el = $("svc-log");
+  if (!el) return;
+  try {
+    const resp = await fetch("/api/events");
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    const events = await resp.json();
+    const list = Array.isArray(events) ? events : [];
+    if (!list.length) {
+      el.textContent = "No events recorded";
+      return;
+    }
+    let html = "";
+    for (const ev of list) {
+      const t = fmtT(ev.created_at);
+      const src = esc(ev.source);
+      const msg = esc(String(ev.message || "").replace(/\n/g, " "));
+      const cls = ev.level === "error" ? "svc-err" : "";
+      html += '<div class="svc-row ' + cls + '"><span class="t-time">' + t + '</span><span class="svc-src">' + src + '</span><span>' + msg + '</span></div>';
+    }
+    el.innerHTML = html;
+  } catch (e) {
+    el.textContent = "Error loading events: " + e;
+  }
+}
 
 async function loadSettings() {
   const [h, cfg, hr, sr] = await Promise.all([
@@ -482,7 +569,7 @@ async function loadSettings() {
   if ($("sr-sev").options.length === 0)
     SEV.forEach((s, i) => $("sr-sev").insertAdjacentHTML("beforeend",
       `<option value="${i}">${s.n} (${i})</option>`));
-  $("sr-body").innerHTML = sr.map(r => `<tr>
+  $("sr-body").innerHTML = (sr || []).map(r => `<tr>
       <td><span class="sev-tag" style="background:var(${SEV[r.severity].c})">${SEV[r.severity].n}</span></td>
       <td>${r.days} day${r.days === 1 ? "" : "s"}</td>
       <td><button class="btn danger" data-del-sr="${r.severity}">Remove</button></td>
@@ -507,15 +594,8 @@ async function loadSettings() {
   $("s-allow").value = cfg.allow_cidrs || "";
   $("allow-rejected").textContent = (cfg.rejected ?? 0).toLocaleString();
 
-  // service log
-  const events = await (await fetch("/api/events")).json();
-  $("svc-log").innerHTML = events.map(ev => `
-    <div class="svc-row ${ev.level === "error" ? "svc-err" : ""}">
-      <span class="t-time">${fmtT(ev.created_at)}</span>
-      <span class="svc-src">${esc(ev.source)}</span>
-      <span>${esc(ev.message)}</span>
-    </div>`).join("") ||
-    '<div style="color:var(--muted);font-size:12px">No events recorded — all services healthy since first start.</div>';
+  // service log — independent try/catch so it always loads
+  // (moved to loadSvcLog called from switchView)
 
   // date/time settings
   if ($("s-tz").options.length === 1) {
@@ -530,7 +610,9 @@ async function loadSettings() {
   if ($("s-tz").selectedIndex < 0) $("s-tz").value = "";
   $("s-clock").value = cfg.time_format || "24";
   $("s-date").value = cfg.date_format || "ymd";
-  $("hr-body").innerHTML = hr.map(r => `<tr>
+  displayCfg = { tz: cfg.tz || "", time_format: cfg.time_format || "24",
+                 date_format: cfg.date_format || "ymd" };
+  $("hr-body").innerHTML = (hr || []).map(r => `<tr>
       <td class="t-host">${esc(r.host)}</td>
       <td>${r.days} day${r.days === 1 ? "" : "s"}</td>
       <td><button class="btn danger" data-del-hr="${esc(r.host)}">Remove</button></td>
@@ -678,9 +760,10 @@ function drawDensity(hoverX) {
   });
   // marker for the current jump position (centered on the bucket)
   if (state.hist.jumpUntil != null) {
-    const bucketStart = state.hist.jumpUntil - densityData.width;
-    const x = (bucketStart - densityData.since) /
-              (densityData.until - densityData.since) * W + bw / 2;
+    const numBuckets = bs.length;
+    const bi = Math.min(numBuckets - 1, Math.max(0,
+      Math.floor((state.hist.jumpUntil - densityData.since) / (densityData.until - densityData.since) * numBuckets)));
+    const x = (bi + 0.5) * bw;
     ctx.strokeStyle = css("--accent");
     ctx.lineWidth = 2;
     ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
@@ -713,7 +796,7 @@ $("h-density").addEventListener("click", e => {
   const rect = e.currentTarget.getBoundingClientRect();
   const frac = (e.clientX - rect.left) / rect.width;
   const t = densityData.since + frac * (densityData.until - densityData.since);
-  state.hist.jumpUntil = Math.min(densityData.until, t + densityData.width);
+  state.hist.jumpUntil = Math.min(densityData.until, t);
   drawDensity();
   const h = state.hist;
   h.oldestId = null; h.done = false; h.loaded = 0;
@@ -772,23 +855,6 @@ $("h-density").addEventListener("mouseleave", () => {
   if (hoverTooltip) hoverTooltip.style.display = "none";
   lastHoverX = null;
   drawDensity();
-});
-
-// quick-jump buttons
-$("view-history").addEventListener("click", e => {
-  const jump = e.target.dataset?.hjump;
-  if (jump == null) return;
-  const secs = +jump;
-  const now = Date.now() / 1000;
-  const w = histWindow();
-  state.hist.jumpUntil = secs === 0 ? now : now - secs;
-  if (state.hist.jumpUntil < w.since) state.hist.range = "86400";
-  drawDensity();
-  state.hist.oldestId = null; state.hist.done = false; state.hist.loaded = 0;
-  $("h-body").innerHTML = ""; $("h-end").hidden = true; $("h-empty").hidden = true;
-  $("h-scroll").scrollTop = 0;
-  loadHist(false);
-  updateHistCount();
 });
 
 // keyboard navigation when history view is active
@@ -923,6 +989,7 @@ function hashToState() {
 let currentView = "logs";
 function switchView(v) {
   currentView = v;
+  $("drawer").classList.remove("open");
   stateToHash();
   updateRangeDeleteBtn();
   document.querySelectorAll("nav button").forEach(b =>
@@ -935,6 +1002,7 @@ function switchView(v) {
   if (v === "hosts") loadHosts();
   if (v === "alerts") loadAlerts();
   if (v === "settings") loadSettings();
+  if (v === "settings") loadSvcLog();
 }
 
 /* ---------------- wiring ---------------- */
@@ -1036,7 +1104,6 @@ $("btn-pause").addEventListener("click", () => {
   $("btn-pause").classList.toggle("primary", state.paused);
 });
 $("log-body").addEventListener("click", e => {
-  if (cellFilter(e.target)) return;
   const tr = e.target.closest("tr");
   if (!tr) return;
   const entry = state.logsById.get(+tr.dataset.id);
@@ -1148,9 +1215,41 @@ for (const [id, fmt] of [["btn-export-csv", "csv"], ["btn-export-json", "json"],
     location.href = "/api/export?format=" + fmt + "&" + histParams();
   });
 $("btn-ack").addEventListener("click", async () => {
+  if (!confirm("Acknowledge all alerts?")) return;
   await fetch("/api/alerts/ack", { method: "POST" });
   if (state.lastStats) state.lastStats.unacked_alerts = 0;
   refreshAlertBadgeCount(0); loadAlerts();
+});
+$("alerts-list").addEventListener("click", async e => {
+  const ackBtn = e.target.closest("[data-ack-alert]");
+  if (ackBtn) {
+    e.stopPropagation();
+    const id = ackBtn.dataset.ackAlert;
+    await fetch("/api/alerts/ack/" + id, { method: "POST" });
+    if (state.lastStats) state.lastStats.unacked_alerts = Math.max(0, (state.lastStats.unacked_alerts || 1) - 1);
+    refreshAlertBadgeCount(state.lastStats?.unacked_alerts || 0);
+    const el = ackBtn.closest(".alert-item");
+    if (el) {
+      const group = el.closest(".alert-host-group");
+      el.remove();
+      if (group && !group.querySelector(".alert-item")) group.remove();
+    }
+    if (!$("alerts-list").querySelector(".alert-item")) $("alerts-empty").hidden = false;
+    return;
+  }
+  const hdr = e.target.closest(".alert-host-header");
+  if (hdr) {
+    const items = hdr.nextElementSibling;
+    if (items) { items.hidden = !items.hidden; hdr.classList.toggle("open", !items.hidden); }
+    return;
+  }
+  const alertEl = e.target.closest(".alert-item");
+  if (alertEl) {
+    try {
+      const a = JSON.parse(alertEl.dataset.alert);
+      openAlertDrawer(a);
+    } catch {}
+  }
 });
 $("btn-rule-add").addEventListener("click", async () => {
   const name = $("r-name").value.trim();
