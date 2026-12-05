@@ -195,7 +195,11 @@ function updateCount() {
 
 async function loadHistory(older) {
   const p = filterParams(200);
-  if (older && state.oldestId) p.set("before_id", state.oldestId);
+  if (older && state.oldestId) {
+    p.set("before_id", state.oldestId);
+    // lets the server bound its search in time instead of scanning everything
+    if (state.oldestTs != null) p.set("before_ts", state.oldestTs);
+  }
   const r = await apiFetch("/api/logs?" + p);
   if (!r) { if (!older) $("log-body").innerHTML = ""; return; }
   const { logs } = await r.json();
@@ -206,7 +210,11 @@ async function loadHistory(older) {
   if (older) body.insertAdjacentHTML("beforeend", html);
   else body.innerHTML = html;
   logs.forEach(e => state.logsById.set(e.id, e));
-  if (logs.length) state.oldestId = Math.min(state.oldestId ?? Infinity, ...logs.map(e => e.id));
+  for (const e of logs) {
+    if (state.oldestId == null || e.id < state.oldestId) {
+      state.oldestId = e.id; state.oldestTs = e.received_at;
+    }
+  }
   $("log-empty").hidden = body.rows.length > 0;
   $("log-empty").textContent = body.rows.length ? "" :
     (hasActiveFilters() ? "No entries match these filters." :
@@ -267,7 +275,12 @@ function openAlertDrawer(a) {
     <div class="f-label">Message</div><pre class="raw">${esc(a.message)}</pre>`;
   $("drawer").classList.add("open");
   $("btn-alert-context").addEventListener("click", async () => {
-    const p = new URLSearchParams({ host: a.host, limit: 200 });
+    const p = new URLSearchParams({
+      host: a.host,
+      since: (a.created_at - 30).toFixed(3),
+      until: (a.created_at + 30).toFixed(3),
+      limit: 400,
+    });
     const resp = await apiFetch("/api/logs?" + p);
     const { logs } = resp ? await resp.json() : { logs: [] };
     const around = (Array.isArray(logs) ? logs : []).filter(l =>
@@ -737,7 +750,10 @@ async function loadHist(reset) {
       loadDensity();
     }
     const p = histParams({ limit: H_PAGE });
-    if (h.oldestId) p.set("before_id", h.oldestId);
+    if (h.oldestId) {
+      p.set("before_id", h.oldestId);
+      if (h.oldestTs != null) p.set("before_ts", h.oldestTs);
+    }
     const r0 = await apiFetch("/api/logs?" + p);
     const { logs } = r0 ? await r0.json() : { logs: [] };
     hideSkeleton();
@@ -747,7 +763,10 @@ async function loadHist(reset) {
       html += rowHtml(e);
     }
     $("h-body").insertAdjacentHTML("beforeend", html);
-    if (logs.length) h.oldestId = logs[logs.length - 1].id;
+    if (logs.length) {
+      h.oldestId = logs[logs.length - 1].id;
+      h.oldestTs = logs[logs.length - 1].received_at;
+    }
     h.loaded += logs.length;
     if (logs.length < H_PAGE) { h.done = true; $("h-end").hidden = h.loaded === 0; }
     $("h-empty").hidden = h.loaded > 0;

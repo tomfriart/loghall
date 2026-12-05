@@ -967,6 +967,11 @@ type Database struct {
 	writeInFlight int64
 	backupRunning atomic.Bool
 
+	// dataBytes caches the data directory size; walking thousands of part
+	// files on every Settings request was the slowest call in the UI.
+	// Refreshed by sizeLoop; -1 means not computed yet.
+	dataBytes atomic.Int64
+
 	// shutdown coordination: stopCh signals background loops, the wait groups
 	// make Close wait for every goroutine that may still touch storage/meta.
 	stopCh   chan struct{}
@@ -1044,10 +1049,12 @@ func NewDatabase(cfg config, bCast *Broadcaster) (*Database, error) {
 	_ = db.reloadRules(context.Background())
 
 	db.stopCh = make(chan struct{})
-	db.loopsWG.Add(3)
+	db.dataBytes.Store(-1)
+	db.loopsWG.Add(4)
 	go func() { defer db.loopsWG.Done(); db.alertWorker() }()
 	go func() { defer db.loopsWG.Done(); db.retentionLoop() }()
 	go func() { defer db.loopsWG.Done(); db.eventDrainLoop() }()
+	go func() { defer db.loopsWG.Done(); db.sizeLoop() }()
 
 	return db, nil
 }
@@ -1558,6 +1565,30 @@ func truncate(s string, n int) string {
 }
 
 // ── retention ──
+
+// sizeLoop keeps dataBytes current: once at startup, then every minute.
+func (db *Database) sizeLoop() {
+	db.dataBytes.Store(dirSize(db.cfg.DataDir))
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-db.stopCh:
+			return
+		case <-ticker.C:
+			db.dataBytes.Store(dirSize(db.cfg.DataDir))
+		}
+	}
+}
+
+// DataBytes returns the cached data directory size, computing it inline
+// only if the background loop has not produced a value yet.
+func (db *Database) DataBytes() int64 {
+	if n := db.dataBytes.Load(); n >= 0 {
+		return n
+	}
+	return dirSize(db.cfg.DataDir)
+}
 
 func (db *Database) retentionLoop() {
 	ticker := time.NewTicker(10 * time.Minute)
@@ -2679,8 +2710,133 @@ func sevBand(sev int) int {
 	return 2
 }
 
+// queryTimeout caps interactive UI queries so a runaway scan cannot pile up
+// behind a closed browser tab. Exports are exempt (they stream full ranges).
+const queryTimeout = 60 * time.Second
+
+// reqCtx returns a context that is cancelled when the client disconnects or
+// after queryTimeout, whichever comes first.
+func reqCtx(r *http.Request) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(r.Context(), queryTimeout)
+}
+
+// logsSlackNs bounds how far id order and _time order may disagree. ids are
+// assigned at write time, _time is the receive time, so parallel writers and
+// a queue backlog can reorder them by (at most) the queue latency — seconds.
+// The windowed search below is exact as long as the skew stays below this.
+const logsSlackNs = int64(300 * time.Second)
+
+// logsWindowSteps are the successive look-back spans of the windowed search.
+// Each step only scans the new slice of time it adds, so the worst case (a
+// filter matching fewer than `limit` rows) reads every row once — the same
+// as a single unbounded query — while the common case touches minutes.
+var logsWindowSteps = []time.Duration{
+	15 * time.Minute, 2 * time.Hour, 16 * time.Hour, 128 * time.Hour, 1024 * time.Hour,
+}
+
+// lqlTimeNs renders unix nanoseconds as an absolute LogsQL timestamp (UTC).
+func lqlTimeNs(ns int64) string {
+	return time.Unix(0, ns).UTC().Format(time.RFC3339Nano)
+}
+
+// mergeTopByID merges two disjoint row sets and keeps the `limit` highest ids,
+// newest first. The result is never nil so it encodes as [] in JSON.
+func mergeTopByID(a, b []logEntry, limit int) []logEntry {
+	out := make([]logEntry, 0, len(a)+len(b))
+	out = append(out, a...)
+	out = append(out, b...)
+	sort.Slice(out, func(i, j int) bool { return out[i].ID > out[j].ID })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+// queryLogs returns the `limit` rows with the highest id matching the filter
+// params — the exact result of `<filter> | sort by (id) desc limit N` — but
+// without sorting the whole store. It searches backwards in time over
+// disjoint slices ending at `hi` (now, or before_ts+slack when paginating)
+// and stops once it holds `limit` rows whose oldest is more than logsSlackNs
+// inside the searched span: any row outside the span is then older than the
+// slack allows and cannot have a higher id than the rows found.
+func (db *Database) queryLogs(ctx context.Context, p map[string]string, limit int) ([]logEntry, error) {
+	base := buildLQL(p)
+	tail := fmt.Sprintf(" | sort by (id) desc limit %d | fields %s", limit, logColumns)
+	run := func(timeFilter string) ([]logEntry, error) {
+		qStr := lqlStar(strings.TrimSpace(base+" "+timeFilter)) + tail
+		out := make([]logEntry, 0)
+		var mu sync.Mutex
+		err := db.runQuery(ctx, qStr, func(blk *logstorage.DataBlock) {
+			entries := blockEntries(blk)
+			mu.Lock()
+			out = append(out, entries...)
+			mu.Unlock()
+		})
+		return out, err
+	}
+	if limit <= 0 {
+		return run("")
+	}
+
+	floorNs := int64(math.MinInt64) // `since` lower bound, already in base
+	if v, err := strconv.ParseFloat(p["since"], 64); err == nil {
+		floorNs = int64(v * 1e9)
+	}
+	hiNs := time.Now().UnixNano()
+	upper := ""
+	if p["before_id"] != "" {
+		if v, err := strconv.ParseFloat(p["before_ts"], 64); err == nil {
+			hiNs = int64(v*1e9) + logsSlackNs
+			upper = "_time:<=" + lqlTimeNs(hiNs)
+		}
+	}
+
+	acc := make([]logEntry, 0)
+	var prevLo int64
+	first := true
+	for _, step := range logsWindowSteps {
+		lo := hiNs - int64(step)
+		if lo <= floorNs {
+			break // the since floor is reached: the final pass covers the rest
+		}
+		var tf string
+		if first {
+			tf = upper + " _time:>=" + lqlTimeNs(lo)
+		} else {
+			tf = "_time:>=" + lqlTimeNs(lo) + " _time:<=" + lqlTimeNs(prevLo-1)
+		}
+		rows, err := run(tf)
+		if err != nil {
+			return nil, err
+		}
+		acc = mergeTopByID(acc, rows, limit)
+		if len(acc) >= limit {
+			oldest := int64(math.MaxInt64)
+			for i := range acc {
+				if ns := int64(acc[i].ReceivedAt * 1e9); ns < oldest {
+					oldest = ns
+				}
+			}
+			if oldest >= lo+logsSlackNs {
+				return acc, nil
+			}
+		}
+		prevLo, first = lo, false
+	}
+	tf := upper
+	if !first {
+		tf = "_time:<=" + lqlTimeNs(prevLo-1)
+	}
+	rows, err := run(tf)
+	if err != nil {
+		return nil, err
+	}
+	return mergeTopByID(acc, rows, limit), nil
+}
+
 func (s *APIServer) handleLogs(w http.ResponseWriter, r *http.Request) {
-	ctx := context.Background()
+	ctx, cancel := reqCtx(r)
+	defer cancel()
 	p := s.qs(r)
 
 	limit := 100
@@ -2691,16 +2847,8 @@ func (s *APIServer) handleLogs(w http.ResponseWriter, r *http.Request) {
 		limit = 1000
 	}
 
-	qStr := strings.TrimSpace(lqlStar(buildLQL(p)) +
-		fmt.Sprintf(" | sort by (id) desc limit %d", limit) + " | fields " + logColumns)
-	logs := make([]logEntry, 0)
-	var mu sync.Mutex
-	if err := s.db.runQuery(ctx, qStr, func(blk *logstorage.DataBlock) {
-		entries := blockEntries(blk)
-		mu.Lock()
-		logs = append(logs, entries...)
-		mu.Unlock()
-	}); err != nil {
+	logs, err := s.db.queryLogs(ctx, p, limit)
+	if err != nil {
 		s.errResp(w, err.Error(), 500)
 		return
 	}
@@ -2708,7 +2856,8 @@ func (s *APIServer) handleLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *APIServer) handleStats(w http.ResponseWriter, r *http.Request) {
-	ctx := context.Background()
+	ctx, cancel := reqCtx(r)
+	defer cancel()
 	now := float64(time.Now().Unix())
 	minuteNow := math.Floor(now/60) * 60
 	var mu sync.Mutex
@@ -2890,7 +3039,8 @@ func (s *APIServer) handleStats(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *APIServer) handleHosts(w http.ResponseWriter, r *http.Request) {
-	ctx := context.Background()
+	ctx, cancel := reqCtx(r)
+	defer cancel()
 	var mu sync.Mutex
 
 	type hostRow struct {
@@ -2970,7 +3120,8 @@ func (s *APIServer) handleHosts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *APIServer) handleApps(w http.ResponseWriter, r *http.Request) {
-	ctx := context.Background()
+	ctx, cancel := reqCtx(r)
+	defer cancel()
 	var mu sync.Mutex
 	type appCount struct {
 		app string
@@ -3031,7 +3182,8 @@ func histogramResult(tlMap map[int][3]int, since, until, width float64, bucketsN
 }
 
 func (s *APIServer) handleHistogram(w http.ResponseWriter, r *http.Request) {
-	ctx := context.Background()
+	ctx, cancel := reqCtx(r)
+	defer cancel()
 	p := s.qs(r)
 	now := float64(time.Now().Unix())
 	since, _ := strconv.ParseFloat(p["since"], 64)
@@ -3146,7 +3298,8 @@ func (s *APIServer) handleHistogram(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *APIServer) handlePulse(w http.ResponseWriter, r *http.Request) {
-	ctx := context.Background()
+	ctx, cancel := reqCtx(r)
+	defer cancel()
 	now := time.Now().Unix()
 
 	qStr := "_time:>=" + lqlTime(float64(now-59)) + " | stats by (_time:1s, severity) count()"
@@ -3265,7 +3418,7 @@ func (s *APIServer) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
 		return s.db.meta.GetSetting(key, def)
 	}
 	fwdStats := s.forwarder.Stats()
-	dbBytes := dirSize(s.db.cfg.DataDir)
+	dbBytes := s.db.DataBytes()
 
 	// disk usage
 	disk := map[string]int64{"total": 0, "free": 0, "used": 0}
