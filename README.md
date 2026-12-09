@@ -109,19 +109,57 @@ image.
 
 ## Quick start
 
+### From the published image
+
+Images for `linux/amd64` and `linux/arm64` are published to
+`ghcr.io/tomfriart/loghall` (`latest` follows `main`; version tags such as
+`1.2.3` follow releases).
+
 ```bash
+mkdir -p loghall-data && sudo chown 99:100 loghall-data   # runs as uid 99, gid 100
+docker run -d --name loghall --restart unless-stopped \
+  -p 514:5514/udp -p 514:5514/tcp -p 8081:8080 \
+  -e UI_PASSWORD=some-long-secret \
+  -v "$PWD/loghall-data:/data" \
+  --stop-timeout 45 \
+  ghcr.io/tomfriart/loghall:latest
+```
+
+Or in a compose file:
+
+```yaml
+services:
+  loghall:
+    image: ghcr.io/tomfriart/loghall:latest
+    restart: unless-stopped
+    stop_grace_period: 45s
+    ports: ["514:5514/udp", "514:5514/tcp", "8081:8080"]
+    environment:
+      UI_PASSWORD: some-long-secret
+    volumes:
+      - ./loghall-data:/data
+```
+
+### From source
+
+```bash
+git clone https://github.com/tomfriart/loghall.git && cd loghall
+echo 'UI_PASSWORD=some-long-secret' >> .env
 docker compose up -d --build
 ```
 
 Then:
 
-- Web UI: **http://localhost:8081** (host `8081` → container `8080`)
+- Web UI: **http://localhost:8081** (host `8081` → container `8080`),
+  user `admin` and your `UI_PASSWORD` (default `ChangeMe`)
 - Point devices at your host on **UDP/TCP port 514**
 
 The container stores all data in the directory bound to `/data`
 (`DATA_PATH`, default `./data` next to `docker-compose.yml`). On a NAS set it
-in a `.env` file so data survives project updates, e.g.
-`DATA_PATH=/mnt/user/unNAS/Software/LoghallDB`.
+in a `.env` file so data survives project updates. On Unraid use a direct
+pool path, e.g. `DATA_PATH=/mnt/cache/appdata/loghall-data`, not a
+`/mnt/user/...` share: the storage engine is slow and unstable on Unraid's
+FUSE layer.
 
 Send a test message from any Linux box:
 
@@ -331,7 +369,12 @@ cmd/healthcheck/   container HEALTHCHECK probe
 scripts/
   soak.sh          soak test: load + health sampling + backups + crash cycles
   loadgen.py       syslog load generator used by soak.sh
-Dockerfile.go      multi-stage Go build
+Dockerfile.go      multi-stage Go build (cross-compiles amd64/arm64)
+.github/workflows/docker.yml   CI: vet + race tests, then publish the image to ghcr.io
 Dockerfile.drain   optional log drain utility
 static/            web UI (no build step, no frameworks)
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

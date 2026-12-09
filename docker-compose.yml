@@ -40,14 +40,13 @@ services:
       # (only directories named by unix time are ever pruned there).
     volumes:
       - ./static:/static:ro
-      # Data directory: default is ./data next to this file (local/dev).
-      # On a NAS/Unraid host set DATA_PATH in a .env file, e.g.
-      #   DATA_PATH=/mnt/user/unNAS/Software/LoghallDB
-      #- ${DATA_PATH:-./data}:/data
-      # Direct cache-pool path, NOT /mnt/user/...: VictoriaLogs storage must
-      # not sit on Unraid's FUSE layer (shfs) — it crashed there and is slow.
-      # The appdata share is cache-only, so the mover never touches this.
-      - /mnt/cache/appdata/loghall-data:/data
+      # Data directory: default is ./data next to this file. Elsewhere, set
+      # DATA_PATH in a .env file next to this file. On Unraid use a direct
+      # pool path such as
+      #   DATA_PATH=/mnt/cache/appdata/loghall-data
+      # and NOT /mnt/user/...: the storage engine must not sit on Unraid's
+      # FUSE layer (shfs), where it is slow and has crashed.
+      - ${DATA_PATH:-./data}:/data
 
  # drain:
  #   build:
