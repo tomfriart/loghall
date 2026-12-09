@@ -27,8 +27,17 @@ services:
       # cap for log-storage caches (default 512MiB); without it the library
       # sizes caches to 60% of the whole host's RAM
       CACHE_MEMORY: "512MiB"
-      # optional: set UI_PASSWORD in .env to require basic auth on the UI
-      UI_PASSWORD: "${UI_PASSWORD:-}"
+      # Web UI login (user UI_USER, default "admin"). The default password is
+      # ChangeMe: set your own in a .env file next to this file, e.g.
+      #   UI_PASSWORD=some-long-secret
+      UI_PASSWORD: "${UI_PASSWORD:-ChangeMe}"
+      # Memory for accepted messages not yet written; beyond it new messages
+      # are dropped and counted (see /api/health). Default 128MiB.
+      QUEUE_MAX_BYTES: "128MiB"
+      # Backups (Settings > Backup) go to /data/backups by default. To keep
+      # them on another disk, mount it and point BACKUP_DIR at it, e.g.
+      #   BACKUP_DIR: /backups   plus a volume  - /mnt/disk1/loghall-backups:/backups
+      # (only directories named by unix time are ever pruned there).
     volumes:
       - ./static:/static:ro
       # Data directory: default is ./data next to this file (local/dev).

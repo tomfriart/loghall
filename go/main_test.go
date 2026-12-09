@@ -377,15 +377,22 @@ func TestBroadcasterPublishSingle(t *testing.T) {
 	}
 }
 
+// Log batches go to live-stream clients via the hub (one tick later).
 func TestBroadcasterPublishBatch(t *testing.T) {
 	b := NewBroadcaster()
-	ch := b.Subscribe()
-	defer b.Unsubscribe(ch)
-	entries := []logEntry{{Message: "a"}, {Message: "b"}}
-	b.PublishBatch("log", entries)
-	msg := <-ch
-	if msg.Kind != "log" {
-		t.Fatalf("kind: %q", msg.Kind)
+	c := b.addClient(parseStreamFilter(nil))
+	defer b.removeClient(c)
+	b.PublishBatch("log", []logEntry{{Message: "a"}, {Message: "b"}})
+	select {
+	case evs := <-c.ch:
+		for _, ev := range evs {
+			if ev.name == "logs" && strings.Count(string(ev.data), `"message"`) == 2 {
+				return
+			}
+		}
+		t.Fatalf("no logs event with 2 rows: %v", evs)
+	case <-time.After(2 * time.Second):
+		t.Fatal("no stream tick")
 	}
 }
 
@@ -420,21 +427,6 @@ func TestBroadcasterEmptyPublish(t *testing.T) {
 	// should not panic with no subscribers
 	b.Publish("log", "test")
 	b.PublishBatch("log", nil)
-}
-
-func TestBroadcasterHasSubscribers(t *testing.T) {
-	b := NewBroadcaster()
-	if b.HasSubscribers() {
-		t.Fatal("should have no subscribers")
-	}
-	ch := b.Subscribe()
-	if !b.HasSubscribers() {
-		t.Fatal("should have subscribers")
-	}
-	b.Unsubscribe(ch)
-	if b.HasSubscribers() {
-		t.Fatal("should have no subscribers after unsub")
-	}
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -647,28 +639,37 @@ func TestIPAllowedNoRules(t *testing.T) {
 	}
 }
 
+// allowDB returns a Database whose allowlist is cidrs.
+func allowDB(t *testing.T, cidrs string) *Database {
+	t.Helper()
+	nets, err := parseAllowList(cidrs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := &Database{}
+	db.allow.Store(&nets)
+	return db
+}
+
 func TestIPAllowedMatchingCIDR(t *testing.T) {
-	_, ipNet, _ := net.ParseCIDR("10.0.0.0/24")
-	db := &Database{allowNetworks: []net.IPNet{*ipNet}}
+	db := allowDB(t, "10.0.0.0/24")
 	if !db.ipAllowed("10.0.0.1") {
 		t.Fatal("should allow matching CIDR")
 	}
 }
 
 func TestIPAllowedNonMatchingCIDR(t *testing.T) {
-	_, ipNet, _ := net.ParseCIDR("10.0.0.0/24")
-	db := &Database{allowNetworks: []net.IPNet{*ipNet}}
+	db := allowDB(t, "10.0.0.0/24")
 	if db.ipAllowed("192.168.1.1") {
 		t.Fatal("should reject non-matching CIDR")
 	}
-	if atomic.LoadInt64(&db.rejected) != 1 {
+	if db.Rejected() != 1 {
 		t.Fatal("rejected counter should be 1")
 	}
 }
 
 func TestIPAllowedInvalidIP(t *testing.T) {
-	_, ipNet, _ := net.ParseCIDR("10.0.0.0/24")
-	db := &Database{allowNetworks: []net.IPNet{*ipNet}}
+	db := allowDB(t, "10.0.0.0/24")
 	if !db.ipAllowed("not-an-ip") {
 		t.Fatal("invalid IP should be allowed (fail-open)")
 	}
@@ -695,27 +696,6 @@ func TestSanitizeTabNewline(t *testing.T) {
 	got := sanitizeTabNewline("a\tb\nc")
 	if got != "a b\\nc" {
 		t.Fatalf("got %q", got)
-	}
-}
-
-func TestStrPtrValNil(t *testing.T) {
-	if strPtrVal(nil) != nil {
-		t.Fatal("nil should return nil")
-	}
-}
-
-func TestStrPtrValEmpty(t *testing.T) {
-	s := ""
-	if strPtrVal(&s) != nil {
-		t.Fatal("empty should return nil")
-	}
-}
-
-func TestStrPtrValContent(t *testing.T) {
-	s := "hello"
-	v := strPtrVal(&s)
-	if v != "hello" {
-		t.Fatalf("got %v", v)
 	}
 }
 
@@ -798,21 +778,6 @@ func TestParse3164Ts(t *testing.T) {
 	ts := parse3164Ts("Jul 31 10:00:00")
 	if ts == "" || !strings.HasPrefix(ts, "20") {
 		t.Fatalf("parse3164Ts: got %q", ts)
-	}
-}
-
-func TestGzipBytesRoundtrip(t *testing.T) {
-	original := []byte("hello gzip world")
-	compressed, err := gzipBytes(original)
-	if err != nil {
-		t.Fatalf("gzip: %v", err)
-	}
-	decompressed, err := gunzipBytes(compressed)
-	if err != nil {
-		t.Fatalf("gunzip: %v", err)
-	}
-	if string(decompressed) != string(original) {
-		t.Fatalf("roundtrip failed: got %q", decompressed)
 	}
 }
 
@@ -2198,6 +2163,10 @@ func TestBackupPrunesOld(t *testing.T) {
 	for i := 1; i <= 9; i++ {
 		if err := os.MkdirAll(filepath.Join(bdir, fmt.Sprintf("%010d", i)), 0o755); err != nil {
 			t.Fatalf("fake backup %d: %v", i, err)
+		}
+		// complete backups carry a manifest; ones without are pruned as incomplete
+		if err := os.WriteFile(filepath.Join(bdir, fmt.Sprintf("%010d", i), "backup.json"), []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
 		}
 	}
 	api := &APIServer{db: db, version: "test", broadcaster: db.broadcaster}

@@ -14,10 +14,12 @@ image.
   extraction, and a safe fallback for malformed messages (nothing is dropped)
 - **Web UI in the same container** — live tail over Server-Sent Events with
   pause and auto-scroll, severity color rails, and a per-second activity pulse
-  in the header. The live view never freezes under load: the server coalesces
-  messages into ~10 SSE frames/s and the browser renders in batched frames
-  (max 250 rows per frame); beyond that it samples the newest rows and shows a
-  "not rendered" counter while everything is still stored and searchable
+  in the header. The live view never freezes under load: the server applies
+  the sidebar filters to the stream itself and, every 100 ms, sends per-band
+  counts for the pulse plus at most the 500 newest matching rows; the browser
+  renders in batched frames (max 250 rows per frame). Rows left out either
+  way are counted in a "not rendered" note while everything is still stored
+  and searchable
 - **History tab**: browse stored logs newest-first with infinite scroll, a
   clickable message-density chart to jump to any moment, time-range presets
   (defaulting to the last 15 minutes) and a custom from/to range; the
@@ -29,9 +31,18 @@ image.
   density chart)
 - **Dashboard**: messages-per-minute chart for the last hour split by severity
   band, 24 h severity breakdown, top hosts and top applications
-- **Hosts view**: every sender with message count, worst severity and last-seen
+- **Hosts view**: every sender with message count, average rate (over the
+  span between its first and last message), worst severity and last-seen
 - **Alert rules**: match on text or regex, minimum severity, host and/or app;
-  matches show as a live badge and in the Alerts tab
+  matches show as a live badge and in the Alerts tab. Repeats of a rule on
+  the same host are **grouped** into the open alert (a ×N count) while they
+  keep arriving within the rule's grouping window (`cooldown_s`, default
+  60 s, 0 = every match is its own alert); acknowledging the alert starts a
+  new one. At most 10,000 alerts are kept (oldest removed first)
+- **Notifications**: new alerts (not grouped repeats) are pushed to a web
+  hook — an **ntfy** topic, a **Gotify** server or any URL accepting a
+  **JSON** POST — with a "Send test" button and sent/failed counters in
+  Settings
 - **Export**: download any selection as CSV, JSON, or plain text (classic
   log-file format). One click per host from the Hosts view extracts **all
   logs of that host**; the History Export… dialog exports the current view
@@ -39,35 +50,45 @@ image.
   7 d, or all time). Files stream in id order with contextual names like
   `loghall_web01_20260927-1500_20260927-1600.csv`.
 - **Data safety by construction**: deletions run as storage-level delete
-  tasks that are crash-safe by design, and the total-count counter is
-  re-verified from storage itself (`POST /api/maintenance/rebuild-stats`) whenever you suspect
-  drift. Charts and totals always reflect exactly what is stored.
+  tasks (or whole-day partition drops) that are crash-safe by design. Charts,
+  host counts and totals are computed from the stored logs when shown; only
+  the total is cached for 5 s (`POST /api/maintenance/rebuild-stats`
+  refreshes it at once). A storage write that fails is counted, logged and
+  reported by `/api/health` instead of being lost silently.
 - **Manual deletion**: delete a host's entire history from the Hosts tab, or
   a specific time range of one host from the History toolbar
   (`POST /api/logs/delete {host, since?, until?}`)
-- **Retention**: automatic purge by age and by row count, running every
-  10 minutes — data is only ever removed by your retention rules or by
-  manual deletion. Global retention is editable in the Settings tab (persisted in
-  the database, surviving restarts; the `RETENTION_DAYS` env var is
-  the initial default), and **per-host rules** can keep a host's logs shorter
-  or longer than the global value
+- **Retention**: automatic purge by age, one minute after start-up, every
+  6 hours, and within seconds of any retention change — data is only ever
+  removed by your retention rules or by manual deletion. Global retention
+  is editable in the Settings tab (persisted in the database, surviving
+  restarts; the `RETENTION_DAYS` env var is the initial default), and
+  **per-host rules** can keep a host's logs shorter or longer than the
+  global value. The longest retention in effect is applied by dropping
+  whole expired days (so an entry may stay up to a day longer); shorter
+  host/severity rules run as exact delete tasks
 - **Log forwarding / relay**: re-send received messages (raw) to another
   syslog destination over UDP or TCP with a severity threshold — feed a SIEM
   while keeping the local searchable copy
 - **Per-severity retention tiers**: e.g. debug 3 days, errors 90 days —
   precedence is host rules > severity rules > global
 - **Sender allowlist**: restrict syslog ingestion to configured IPs/CIDRs
+  (bare IPs accepted); a list with an invalid entry is refused rather than
+  half-applied
 - **JSON-aware ingestion**: messages that are JSON objects are parsed and
   shown as structured data in the detail drawer
 - **Saved views** (server-side), **click-to-filter** on any host/app/severity
   in a log row, **context view** (±30 s around any entry from the same host),
   **live regex highlighting**, and a **dark/light theme** stored server-side
-- **Optional login**: HTTP Basic auth for the UI and API via env vars
+- **Login**: HTTP Basic auth for the UI and API, **on by default** (user
+  `admin`, password `ChangeMe` — set your own `UI_PASSWORD`; the server
+  warns at start-up while the default is in use). State-changing requests
+  from other sites are refused (cross-origin protection)
 - **Date & time display settings** (time zone, 12/24 h clock, date order)
   saved server-side so every browser sees the same format
 - Log detail drawer with parsed fields, structured data and the raw message
-- **Storage indicator** in Settings: live database size next to remaining disk
-  space, with a usage bar
+- **Storage indicator** in Settings: live database and backup size next to
+  remaining disk space, with a usage bar
 - **Shareable URLs**: the current view and every filter (including custom time
   ranges) are reflected in the URL hash, so refreshing or bookmarking keeps
   your exact view
@@ -76,13 +97,15 @@ image.
   generator: **600,000 msg/s sustained over TCP for 15 s (9 M messages,
   zero loss) while serving live dashboard queries**, up to ~700,000 msg/s
   in short bursts without queries; UDP sustains ~200,000 msg/s loss-free
-  (the single kernel socket receive path is the limit). Overload beyond the
-  queue is counted and surfaced on the dashboard, never silently discarded
+  (the single kernel socket receive path is the limit). The ingest queue is
+  bounded by memory (`QUEUE_MAX_BYTES`); overload beyond it is counted and
+  surfaced on the dashboard and in `/api/health`, never silently discarded
 - **Scales to very large datasets**: the embedded storage engine keeps
   columnar, time-partitioned blocks on disk, so dashboard, hosts, histogram
   and total-count queries stay fast as data grows; retention deletes run as
   background storage tasks that never block ingest
-- Health endpoint and Docker `HEALTHCHECK`; runs as a non-root user
+- Health endpoint (HTTP 503 with the reason when storage writes fail or the
+  disk is nearly full) and Docker `HEALTHCHECK`; runs as a non-root user
 
 ## Quick start
 
@@ -131,15 +154,26 @@ print('Sent 500 messages')
 | `SYSLOG_TCP_PORT`| `5514`           | TCP listen port inside the container          |
 | `HTTP_PORT`      | `8080`           | Web UI / API port                             |
 | `DATA_DIR`       | `./data`         | Directory for embedded storage (`logstorage/`, `meta.db`) |
-| `RETENTION_DAYS` | `30`             | Delete entries older than this               |
+| `RETENTION_DAYS` | `30`             | Initial global retention; afterwards set in Settings |
 | `DATA_PATH`      | `./data`         | Host directory bound to container `/data` (compose only) |
-| `UI_USER`        | `admin`          | Basic-auth username (used when password set) |
-| `UI_PASSWORD`    | *(empty)*        | Set to require login on the UI and API       |
+| `UI_USER`        | `admin`          | Basic-auth username                           |
+| `UI_PASSWORD`    | `ChangeMe`       | Basic-auth password for the UI and API — **change it** |
+| `QUEUE_MAX_BYTES`| `128MiB`         | Memory for accepted messages not yet written; beyond it new messages are dropped and counted (`KiB`/`MiB`/`GiB`, `KB`/`MB`/`GB` or bytes) |
+| `BACKUP_DIR`     | `DATA_DIR/backups` | Where online backups go                     |
+| `CACHE_MEMORY`   | `512MiB`         | Cap for the storage engine's caches           |
 | `BIND_ADDRESS`   | `0.0.0.0`        | Listen address                               |
 | `STATIC_DIR`     | `static`         | Directory for web UI static files            |
 
 The container listens on unprivileged port 5514 internally and runs as a
 non-root user; `docker-compose.yml` maps host port 514 to it.
+
+`docker-compose.yml` passes `UI_PASSWORD` through from the environment or
+a `.env` file next to it, falling back to `ChangeMe`:
+
+```bash
+echo 'UI_PASSWORD=some-long-secret' >> .env
+docker compose up -d
+```
 
 ## Pointing devices at loghall
 
@@ -152,28 +186,36 @@ non-root user; `docker-compose.yml` maps host port 514 to it.
 
 ## API
 
-All endpoints return JSON unless noted. With `UI_PASSWORD` set, use Basic auth.
+All endpoints return JSON unless noted and, except `/api/health`, need
+Basic auth (`UI_USER` / `UI_PASSWORD`). Each route accepts only the method
+shown (others get 405); invalid input gets 400 with `{"error": "..."}`.
+State-changing requests from another site are refused with 403.
 
 | Endpoint | Description |
 | -------- | ----------- |
-| `GET /api/health` | Liveness + version, build number, build datetime, plus runtime stats for monitoring: `uptime_s`, `heap_mb`, `goroutines`, `queue`, `dropped` (always unauthenticated, so container healthchecks keep working when `UI_PASSWORD` is set) |
-| `GET /api/logs` | Query logs. Params: `q`, `severity` (CSV of 0–7), `facility`, `host`, `app`, `since`, `until` (epoch), `before_id` (pagination), `limit` (≤1000) |
-| `GET /api/stream` | Server-Sent Events: `log` and `alert` events |
+| `GET /api/health` | Version, build, `uptime_s`, `heap_mb`, `goroutines`, plus `ok`, `problem`, `write_errors`, `last_write_error`, `rows_lost`, `queue`, `queue_bytes`, `queue_max_bytes`, `dropped`, `disk_free`. **503** when not ok (storage writes failing, or disk free below 512 MiB / 1 %). No login needed, so container healthchecks work |
+| `GET /api/logs` | Query logs, newest first. Params: `q`, `severity` (CSV of 0–7), `facility`, `host`, `app`, `since`, `until` (epoch), `before_id` + `before_ts` (pagination: the last row's `id` and `received_at`), `limit` (≤1000) |
+| `GET /api/stream` | Server-Sent Events, filtered by the same `q`/`severity`/`facility`/`host`/`app` params. Every 100 ms: `counts` (all new rows as `[err, warn, info]`), `logs` (array of the newest ≤500 matching rows), `skip` (matching rows left out); plus `alerts` (array of newly opened alerts) |
 | `GET /api/stats` | Totals, severity breakdown, top hosts/apps, 60-min timeline |
-| `GET /api/hosts` | Hosts with counts, worst severity, last seen |
+| `GET /api/histogram` | Message density for the History chart (same filter params) |
+| `GET /api/hosts` | Hosts with count `c`, `avg_per_min`, `worst` severity, `last_seen` |
 | `GET /api/pulse` | Per-second severity counts for the last 60 s (header chart seed) |
 | `GET /api/apps` | Distinct application names |
-| `GET /api/export?format=csv\|json\|txt` | Streamed download: same filter params, plus `host`, optional `limit` |
-| `GET/POST /api/settings` | Read / update global retention, storage + disk usage |
-| `GET/POST /api/retention/hosts`, `DELETE /api/retention/hosts?host=` | Per-host retention rules |
-| `GET/POST /api/retention/severities`, `DELETE ...?severity=` | Per-severity retention tiers |
+| `GET /api/events` | Service log (newest 100 of 500 kept) |
+| `GET /api/export?format=csv\|json\|txt` | Streamed download, oldest first: same filter params, optional `limit` |
+| `GET/POST /api/settings` | Read / update settings (retention, display, forwarding, allowlist, notifications), storage, backup and disk usage, forwarder and notification counters. Values are validated; one invalid value refuses the whole update |
+| `GET/POST/DELETE /api/retention/hosts` (`DELETE ?host=`) | Per-host retention rules |
+| `GET/POST/DELETE /api/retention/severities` (`DELETE ?severity=`) | Per-severity retention tiers |
+| `GET/POST/DELETE /api/filters/hosts` (`DELETE ?host=`) | Per-host severity filters (severities not recorded) |
 | `GET/POST /api/views`, `DELETE /api/views/{id}` | Saved views |
-| `GET/POST /api/rules`, `DELETE /api/rules/{id}` | Manage alert rules |
-| `GET /api/alerts`, `POST /api/alerts/ack` | List / acknowledge alerts |
+| `GET/POST /api/rules`, `DELETE /api/rules/{id}` | Alert rules: `name` (required), `pattern`, `is_regex`, `max_severity`, `host`, `app`, `cooldown_s` (grouping window, 0–86400, default 60) |
+| `GET /api/alerts` | Alerts with `app`, `count` (grouped repeats) and `last_at` |
+| `POST /api/alerts/ack`, `POST /api/alerts/ack/{id}` | Acknowledge all / one alert |
+| `POST /api/notify/test` | Send a test notification to the configured URL (502 with the error if it fails) |
 | `POST /api/logs/delete` | Delete one host's logs (optional `since`/`until` range) |
 | `POST /api/logs/clear` | Delete all logs and alerts |
-| `POST /api/maintenance/backup` | Online backup to `DATA_DIR/backups/<unix-ts>/` (returns manifest; see below) |
-| `POST /api/maintenance/rebuild-stats` | Re-count `total_logs` from storage after suspected counter drift |
+| `POST /api/maintenance/backup` | Online backup to `BACKUP_DIR/<unix-ts>/` (returns manifest; see below) |
+| `POST /api/maintenance/rebuild-stats` | Recount the cached total from storage now |
 
 ## Operational notes
 
@@ -182,19 +224,20 @@ All endpoints return JSON unless noted. With `UI_PASSWORD` set, use Basic auth.
   events). PostgreSQL-era files from older installs are ignored on startup,
   so a legacy data directory can be reused in place.
 - **Online backup**: `POST /api/maintenance/backup` takes a consistent,
-  restorable snapshot **while the server keeps running**. It briefly gates
-  intake (milliseconds plus queue drain), force-flushes storage, creates
+  restorable snapshot **while the server keeps running** — ingest, queries
+  and forwarding are never paused. It force-flushes storage, creates
   hardlinked partition snapshots (the same mechanism VictoriaLogs' own
-  backup tooling uses), copies them to `DATA_DIR/backups/<unix-ts>/`,
-  writes `meta.db` via a consistent bbolt transaction, and deletes the
-  snapshots. `backup.json` is written **last** — only restore directories
-  that contain it. The newest 7 backups are kept. Ingest is blocked only
-  for the initial quiesce; queries and forwarding stay online for the whole
-  copy.
+  backup tooling uses), copies them to `BACKUP_DIR/<unix-ts>/` (default
+  `DATA_DIR/backups`) with every file synced to disk, writes `meta.db` via
+  a consistent bbolt transaction, and deletes the snapshots. The backup
+  holds everything written before it started. `backup.json` is written
+  **last** — only restore directories that contain it. The newest 7
+  complete backups are kept; directories left incomplete by an interrupted
+  backup are removed. Backups inside `DATA_DIR` share its disk: set
+  `BACKUP_DIR` to a mounted path on another disk to survive a disk loss.
 
   ```bash
-  # trigger a backup (no auth, or -u admin:$UI_PASSWORD when set)
-  curl -X POST http://localhost:8081/api/maintenance/backup
+  curl -u "admin:$UI_PASSWORD" -X POST http://localhost:8081/api/maintenance/backup
   ```
 
   **Restore** (server stopped): *replace* — don't merge — `logstorage/` and
@@ -216,17 +259,20 @@ All endpoints return JSON unless noted. With `UI_PASSWORD` set, use Basic auth.
 
   The offline fallback (copy `DATA_DIR` while stopped) still works and is
   covered by the restore layout above.
-- **Shutdown**: SIGTERM drains the ingest queue, forwarder and event log
-  (up to ~30 s) before closing storage, so `docker stop` loses nothing;
+- **Shutdown**: SIGTERM stops the listeners, then waits until every
+  accepted message is written (up to 25 s), flushes the forwarder and
+  event log, and closes storage, so `docker stop` loses nothing;
   `docker-compose.yml` sets `stop_grace_period: 45s` accordingly. After a
   hard kill (`kill -9`, power loss) only the in-flight queue is lost —
   committed data and delete tasks are crash-safe by construction. Container
   logs are capped (`max-size: 10m`, 3 files) so 24/7 stdout logging never
   fills the disk.
-- **Monitoring**: poll `GET /api/health` (no auth needed) — `ok`,
-  `uptime_s`, `heap_mb`, `goroutines`, `queue`, `dropped`. Alert on
-  `ok != true`, `dropped` increasing, or `heap_mb`/`goroutines` growing
-  without bound. `/api/health` is also the Docker `HEALTHCHECK`.
+- **Monitoring**: poll `GET /api/health` (no auth needed). It answers 503
+  with `ok: false` and a `problem` while storage writes fail (`write_errors`,
+  `rows_lost`, `last_write_error`) or the disk is nearly full (`disk_free`).
+  Also alert on `dropped` increasing or `heap_mb`/`goroutines` growing
+  without bound. `/api/health` is also the Docker `HEALTHCHECK`, which
+  marks the container unhealthy on anything but 200.
 - **Soak / release validation**: `scripts/soak.sh` runs a self-contained
   soak — sustained load (`scripts/loadgen.py`), health sampling to CSV,
   online backups mid-run, optional `kill -9` crash cycles — and asserts
@@ -236,11 +282,13 @@ All endpoints return JSON unless noted. With `UI_PASSWORD` set, use Basic auth.
   ```bash
   scripts/soak.sh -d 60 -r 500 -c 2     # 1 hour, 500 msg/s, 2 crash cycles
   ```
-- **Overload behavior**: ingest is queued (1M messages) and written in
-  batches by 4 parallel workers; if the queue fills, messages are dropped and
-  counted — see the "dropped" card on the dashboard.
-- **Throughput**: 4 parallel writer goroutines batch rows into the embedded
-  storage engine; queries are answered straight from columnar blocks. UDP can
+- **Overload behavior**: ingest is queued (up to `QUEUE_MAX_BYTES` of
+  messages, default 128 MiB) and written in batches by parallel workers; if
+  the queue fills, messages are dropped and counted — see the "dropped"
+  card on the dashboard, the service log and `/api/health`.
+- **Throughput**: one writer goroutine per CPU (at least 4) batches rows
+  into the embedded storage engine; queries are answered straight from
+  columnar blocks. UDP can
   still lose packets during extreme instantaneous bursts at the kernel level;
   use TCP for senders that must never lose a message, and consider raising
   `net.core.rmem_max` on the Docker host if you expect heavy UDP bursts.
@@ -249,16 +297,37 @@ All endpoints return JSON unless noted. With `UI_PASSWORD` set, use Basic auth.
   `DATA_DIR` volume for your retention window; the dashboard reads columnar
   summaries, so it stays fast at any ingest rate.
 - **Security**: syslog itself is unauthenticated by design — restrict port 514
-  to trusted networks with your firewall. Set `UI_PASSWORD` if the UI port is
-  reachable beyond localhost, and put a TLS reverse proxy (Caddy, Traefik,
-  nginx) in front of port 8080 for HTTPS.
+  to trusted networks with your firewall, or use the sender allowlist. The
+  UI and API require a login by default; replace the default `ChangeMe`
+  password with your own `UI_PASSWORD`, and put a TLS reverse proxy (Caddy,
+  Traefik, nginx) in front of port 8080 for HTTPS — Basic auth sends the
+  password with every request.
+- **Time zones**: RFC 3164 timestamps carry no zone or year. They are read
+  in the time zone chosen in Settings (default: the server's `TZ`, UTC in
+  the container), and the year is the
+  one that puts the timestamp closest to the time of receipt, so December
+  messages received in January keep the right year.
 
 ## Project layout
 
 ```
 go/
-  main.go          entire Go server (parser, listeners, writers, HTTP API)
+  main.go          start-up and graceful shutdown
+  config.go        environment variables
+  listeners.go     UDP/TCP syslog receivers
+  parser.go        RFC 5424 / RFC 3164 parsing
+  database.go      ingest queue, allowlist, health
+  writer.go        batched storage writes, alert matching
+  query.go         LogsQL query building and paging
+  retention.go     retention planning, partition drops, delete tasks
+  backup.go        online backups
+  broadcast.go     live stream hub (filtered SSE)
+  alerts.go        alert rules
+  notifier.go      ntfy / Gotify / JSON notifications
+  forwarder.go     syslog relay
   meta.go          embedded bbolt store (settings, rules, views, alerts, events)
+  api.go, handlers_*.go, export.go   HTTP API
+cmd/healthcheck/   container HEALTHCHECK probe
 scripts/
   soak.sh          soak test: load + health sampling + backups + crash cycles
   loadgen.py       syslog load generator used by soak.sh

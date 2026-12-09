@@ -13,13 +13,12 @@ import (
 	"github.com/VictoriaMetrics/VictoriaLogs/lib/logstorage"
 )
 
-// queryLogsUnbounded is the pre-windowing implementation of /api/logs: one
-// global `sort by (id) desc limit N`. It is the reference the windowed
-// search must reproduce exactly.
+// queryLogsUnbounded is the reference for /api/logs: one global
+// `sort by (_time) desc limit N`. The windowed search must reproduce it.
 func queryLogsUnbounded(t *testing.T, db *Database, p map[string]string, limit int) []logEntry {
 	t.Helper()
 	qStr := strings.TrimSpace(lqlStar(buildLQL(p)) +
-		fmt.Sprintf(" | sort by (id) desc limit %d", limit) + " | fields " + logColumns)
+		fmt.Sprintf(" | sort by (_time) desc limit %d", limit) + " | fields " + logColumns)
 	out := make([]logEntry, 0)
 	var mu sync.Mutex
 	if err := db.runQuery(context.Background(), qStr, func(blk *logstorage.DataBlock) {
@@ -34,9 +33,7 @@ func queryLogsUnbounded(t *testing.T, db *Database, p map[string]string, limit i
 }
 
 // seedWindowRows writes rows spread over the last 60 days: dense in the
-// last hour, sparse further back. Rows are written in shuffled order within
-// 60 s groups, so id order and _time order disagree by up to a minute
-// (inside logsSlackNs), like parallel writers do in production.
+// last hour, sparse further back, in shuffled order within 60 s groups.
 func seedWindowRows(t *testing.T, db *Database) int {
 	t.Helper()
 	now := float64(time.Now().Unix())
@@ -221,5 +218,71 @@ func TestDataBytesCached(t *testing.T) {
 	}
 	if db.DataBytes() <= 0 {
 		t.Fatalf("DataBytes = %d, want > 0 (meta.db exists)", db.DataBytes())
+	}
+}
+
+// writeLegacyRows stores rows the way versions before the receive stamp
+// did: _time is ReceivedAt, and the id is unrelated to it (assigned later
+// by one of several writers).
+func writeLegacyRows(t *testing.T, db *Database, entries []logEntry) {
+	t.Helper()
+	lr := logstorage.GetLogRows(logStreamFields, nil, nil, nil, "")
+	defer logstorage.PutLogRows(lr)
+	for _, e := range entries {
+		lr.MustAdd(db.tenant, int64(e.ReceivedAt*1e9), []logstorage.Field{
+			{Name: "host", Value: e.Host}, {Name: "app", Value: e.App},
+			{Name: "_msg", Value: e.Message}, {Name: "severity", Value: "6"},
+			{Name: "facility", Value: "1"},
+			{Name: "id", Value: strconv.FormatInt(e.ID, 10)},
+			{Name: "received_at", Value: strconv.FormatFloat(e.ReceivedAt, 'f', -1, 64)},
+		}, len(logStreamFields))
+	}
+	db.storage.MustAddRows(lr)
+	waitRows(t, db, "*", int64(len(entries)))
+}
+
+// TestLogsPaginateByReceiveTimeAcrossLegacyRows: the log view is newest
+// first by receive time, and "load older" (before_id + before_ts, as the
+// UI sends) returns every row once, also for rows stored before ids became
+// receive stamps, whose id order disagrees with their time order.
+func TestLogsPaginateByReceiveTimeAcrossLegacyRows(t *testing.T) {
+	db := testDB(t)
+	now := float64(time.Now().Add(-time.Hour).UnixNano()) / 1e9
+	var legacy []logEntry
+	for i := 0; i < 30; i++ {
+		legacy = append(legacy, logEntry{Host: "old", App: "a", Message: fmt.Sprint("legacy ", i),
+			ReceivedAt: now - float64(i)*600, // 10 min apart, newest first
+			ID:         1_000_000 + int64(i*7%30)})
+	}
+	writeLegacyRows(t, db, legacy)
+	seedLogs(t, db, syslogLine(14, "2026-01-01T00:00:00Z", "new", "a", "fresh 1"),
+		syslogLine(14, "2026-01-01T00:00:00Z", "new", "a", "fresh 2"))
+	waitRows(t, db, "*", 32) // seedLogs only waits for 2 rows in total
+
+	var got []logEntry
+	p := map[string]string{}
+	for page := 0; page < 20; page++ {
+		rows, err := db.queryLogs(context.Background(), p, 7)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) == 0 {
+			break
+		}
+		got = append(got, rows...)
+		last := rows[len(rows)-1]
+		p = map[string]string{
+			"before_id": strconv.FormatInt(last.ID, 10),
+			"before_ts": strconv.FormatFloat(last.ReceivedAt, 'f', -1, 64),
+		}
+	}
+	if len(got) != 32 {
+		t.Fatalf("paged %d rows, want 32", len(got))
+	}
+	for i := 1; i < len(got); i++ {
+		if got[i].ReceivedAt >= got[i-1].ReceivedAt {
+			t.Fatalf("row %d (%q at %f) not older than row %d (%q at %f)",
+				i, got[i].Message, got[i].ReceivedAt, i-1, got[i-1].Message, got[i-1].ReceivedAt)
+		}
 	}
 }

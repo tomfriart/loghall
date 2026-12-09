@@ -20,7 +20,6 @@ import (
 
 var (
 	bktSettings  = []byte("settings")
-	bktCounters  = []byte("counters")
 	bktRules     = []byte("rules")
 	bktViews     = []byte("views")
 	bktAlerts    = []byte("alerts")
@@ -29,6 +28,7 @@ var (
 	bktSevFilter = []byte("sev_filter")
 	bktEvents    = []byte("events")
 	bktSeq       = []byte("seq")
+	bktAlertOpen = []byte("alert_open") // rule+host → newest alert id (grouping)
 )
 
 type MetaStore struct {
@@ -56,11 +56,15 @@ func OpenMetaStore(path string) (*MetaStore, error) {
 		return nil, fmt.Errorf("open meta store: %w", err)
 	}
 	err = db.Update(func(tx *bolt.Tx) error {
-		for _, b := range [][]byte{bktSettings, bktCounters, bktRules, bktViews,
-			bktAlerts, bktHostRet, bktSevRet, bktSevFilter, bktEvents, bktSeq} {
+		for _, b := range [][]byte{bktSettings, bktRules, bktViews,
+			bktAlerts, bktHostRet, bktSevRet, bktSevFilter, bktEvents, bktSeq, bktAlertOpen} {
 			if _, err := tx.CreateBucketIfNotExists(b); err != nil {
 				return err
 			}
+		}
+		// alerts from versions without the unacked counter: count once
+		if seq := tx.Bucket(bktSeq); seq.Get(keyAlertsUnacked) == nil {
+			return seqPut(seq, keyAlertsUnacked, countUnacked(tx))
 		}
 		return nil
 	})
@@ -111,45 +115,16 @@ func (m *MetaStore) GetSetting(key, def string) string {
 	return v
 }
 
-func (m *MetaStore) SetSetting(key, value string) error {
+// SetSettings stores several settings in one transaction.
+func (m *MetaStore) SetSettings(kv map[string]string) error {
 	return m.db.Update(func(tx *bolt.Tx) error {
-		return tx.Bucket(bktSettings).Put([]byte(key), []byte(value))
-	})
-}
-
-// ── counters ──
-
-func (m *MetaStore) GetCounter(key string) int64 {
-	var n int64
-	m.db.View(func(tx *bolt.Tx) error {
-		if b := tx.Bucket(bktCounters); b != nil {
-			if raw := b.Get([]byte(key)); raw != nil {
-				n, _ = strconv.ParseInt(string(raw), 10, 64)
+		b := tx.Bucket(bktSettings)
+		for k, v := range kv {
+			if err := b.Put([]byte(k), []byte(v)); err != nil {
+				return err
 			}
 		}
 		return nil
-	})
-	return n
-}
-
-func (m *MetaStore) IncCounter(key string, delta int64) error {
-	return m.db.Update(func(tx *bolt.Tx) error {
-		b := tx.Bucket(bktCounters)
-		n := int64(0)
-		if raw := b.Get([]byte(key)); raw != nil {
-			n, _ = strconv.ParseInt(string(raw), 10, 64)
-		}
-		n += delta
-		if n < 0 {
-			n = 0
-		}
-		return b.Put([]byte(key), []byte(strconv.FormatInt(n, 10)))
-	})
-}
-
-func (m *MetaStore) SetCounter(key string, value int64) error {
-	return m.db.Update(func(tx *bolt.Tx) error {
-		return tx.Bucket(bktCounters).Put([]byte(key), []byte(strconv.FormatInt(value, 10)))
 	})
 }
 
@@ -257,43 +232,129 @@ func (m *MetaStore) ViewsDelete(id string) error {
 
 // ── alerts ──
 
+// alertRow2 is one alert: a rule matching on a host. Repeats while the
+// alert is unacked and within the rule's cooldown raise Count and move
+// LastAt/LogID/Message to the latest occurrence.
 type alertRow2 struct {
 	ID        int64   `json:"id"`
 	RuleID    int     `json:"rule_id"`
 	RuleName  string  `json:"rule_name"`
 	LogID     int64   `json:"log_id"`
 	Host      string  `json:"host"`
-	Severity  int     `json:"severity"`
+	App       string  `json:"app"`
+	Severity  int     `json:"severity"` // worst (lowest) seen
 	Message   string  `json:"message"`
 	CreatedAt float64 `json:"created_at"`
+	LastAt    float64 `json:"last_at"`
+	Count     int     `json:"count"`
 	Acked     int     `json:"acked"`
+
+	cooldown float64 // seconds; from the rule, not stored
 }
 
-func (m *MetaStore) AlertsAdd(batch []alertRow2) error {
-	if len(batch) == 0 {
-		return nil
+// alertsCap bounds the stored alerts; the oldest are removed beyond it.
+const alertsCap = 10000
+
+var (
+	keyAlertsSeq     = []byte("alerts")
+	keyAlertsUnacked = []byte("alerts_unacked")
+)
+
+func seqGet(b *bolt.Bucket, k []byte) int64 {
+	n, _ := strconv.ParseInt(string(b.Get(k)), 10, 64)
+	return n
+}
+
+func seqPut(b *bolt.Bucket, k []byte, n int64) error {
+	return b.Put(k, []byte(strconv.FormatInt(n, 10)))
+}
+
+// openAlertKey indexes the newest alert of a rule on a host.
+func openAlertKey(ruleID int, host string) []byte {
+	return []byte(strconv.Itoa(ruleID) + "\x00" + host)
+}
+
+// normalize fills fields that alerts stored by older versions lack.
+func (a *alertRow2) normalize() {
+	if a.Count == 0 {
+		a.Count = 1
 	}
-	return m.db.Update(func(tx *bolt.Tx) error {
-		b := tx.Bucket(bktAlerts)
-		seq := tx.Bucket(bktSeq)
-		v := seq.Get([]byte("alerts"))
-		n := int64(0)
-		if v != nil {
-			n, _ = strconv.ParseInt(string(v), 10, 64)
-		}
-		for _, a := range batch {
-			n++
-			a.ID = n
+	if a.LastAt == 0 {
+		a.LastAt = a.CreatedAt
+	}
+}
+
+// AlertsAdd stores alerts, folding repeats into open alerts (see
+// alertRow2), and returns the alerts it opened. It keeps the unacked count
+// and the alertsCap bound in the same transaction.
+func (m *MetaStore) AlertsAdd(batch []alertRow2) ([]alertRow2, error) {
+	if len(batch) == 0 {
+		return nil, nil
+	}
+	var opened []alertRow2
+	err := m.db.Update(func(tx *bolt.Tx) error {
+		b, open, seq := tx.Bucket(bktAlerts), tx.Bucket(bktAlertOpen), tx.Bucket(bktSeq)
+		last, unacked := seqGet(seq, keyAlertsSeq), seqGet(seq, keyAlertsUnacked)
+		put := func(a alertRow2) error {
 			raw, err := json.Marshal(a)
 			if err != nil {
 				return err
 			}
-			if err := b.Put(entKey(n), raw); err != nil {
+			return b.Put(entKey(a.ID), raw)
+		}
+		for _, a := range batch {
+			okey := openAlertKey(a.RuleID, a.Host)
+			if a.cooldown > 0 {
+				if raw := b.Get(open.Get(okey)); raw != nil {
+					var g alertRow2
+					if json.Unmarshal(raw, &g) == nil && g.Acked == 0 {
+						g.normalize()
+						if a.CreatedAt-g.LastAt <= a.cooldown {
+							g.Count++
+							g.LastAt, g.LogID, g.Message = a.CreatedAt, a.LogID, a.Message
+							g.Severity = min(g.Severity, a.Severity)
+							if err := put(g); err != nil {
+								return err
+							}
+							continue
+						}
+					}
+				}
+			}
+			last++
+			a.ID, a.Count, a.LastAt, a.Acked = last, 1, a.CreatedAt, 0
+			if err := put(a); err != nil {
+				return err
+			}
+			if err := open.Put(okey, entKey(a.ID)); err != nil {
+				return err
+			}
+			unacked++
+			opened = append(opened, a)
+		}
+		// cap: ids are sequential, so everything at or below last-cap goes
+		c := b.Cursor()
+		for k, v := c.First(); k != nil; k, v = c.First() {
+			if id, _ := strconv.ParseInt(string(k), 10, 64); id > last-alertsCap {
+				break
+			}
+			var a alertRow2
+			if json.Unmarshal(v, &a) == nil && a.Acked == 0 {
+				unacked--
+			}
+			if err := b.Delete(k); err != nil {
 				return err
 			}
 		}
-		return seq.Put([]byte("alerts"), []byte(strconv.FormatInt(n, 10)))
+		if err := seqPut(seq, keyAlertsSeq, last); err != nil {
+			return err
+		}
+		return seqPut(seq, keyAlertsUnacked, max(unacked, 0))
 	})
+	if err != nil {
+		return nil, err
+	}
+	return opened, nil
 }
 
 func (m *MetaStore) AlertsList(limit int) ([]alertRow2, error) {
@@ -304,6 +365,7 @@ func (m *MetaStore) AlertsList(limit int) ([]alertRow2, error) {
 		for k, v := c.Last(); k != nil && len(out) < limit; k, v = c.Prev() {
 			var a alertRow2
 			if err := json.Unmarshal(v, &a); err == nil {
+				a.normalize()
 				out = append(out, a)
 			}
 		}
@@ -315,16 +377,25 @@ func (m *MetaStore) AlertsList(limit int) ([]alertRow2, error) {
 	return out, err
 }
 
+// AlertsUnackedCount is kept up to date by every alert change (no scan).
 func (m *MetaStore) AlertsUnackedCount() int64 {
 	var n int64
 	m.db.View(func(tx *bolt.Tx) error {
-		return tx.Bucket(bktAlerts).ForEach(func(k, v []byte) error {
-			var a alertRow2
-			if err := json.Unmarshal(v, &a); err == nil && a.Acked == 0 {
-				n++
-			}
-			return nil
-		})
+		n = seqGet(tx.Bucket(bktSeq), keyAlertsUnacked)
+		return nil
+	})
+	return n
+}
+
+// countUnacked recounts unacked alerts (once, for data from older versions).
+func countUnacked(tx *bolt.Tx) int64 {
+	var n int64
+	tx.Bucket(bktAlerts).ForEach(func(k, v []byte) error {
+		var a alertRow2
+		if json.Unmarshal(v, &a) == nil && a.Acked == 0 {
+			n++
+		}
+		return nil
 	})
 	return n
 }
@@ -347,7 +418,7 @@ func (m *MetaStore) AlertsAckAll() error {
 				return err
 			}
 		}
-		return nil
+		return seqPut(tx.Bucket(bktSeq), keyAlertsUnacked, 0)
 	})
 }
 
@@ -362,24 +433,39 @@ func (m *MetaStore) AlertsAck(id string) error {
 		if err := json.Unmarshal(raw, &a); err != nil {
 			return err
 		}
+		if a.Acked == 1 {
+			return nil
+		}
 		a.Acked = 1
 		enc, err := json.Marshal(a)
 		if err != nil {
 			return err
 		}
-		return b.Put(padKeyStr(id), enc)
+		if err := b.Put(padKeyStr(id), enc); err != nil {
+			return err
+		}
+		seq := tx.Bucket(bktSeq)
+		return seqPut(seq, keyAlertsUnacked, max(seqGet(seq, keyAlertsUnacked)-1, 0))
 	})
 }
 
+// AlertsPrune removes alerts whose last occurrence is older than cutoff.
 func (m *MetaStore) AlertsPrune(cutoff float64) error {
 	return m.db.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bktAlerts)
 		c := b.Cursor()
 		var del [][]byte
+		var delUnacked int64
 		for k, v := c.First(); k != nil; k, v = c.Next() {
 			var a alertRow2
-			if err := json.Unmarshal(v, &a); err == nil && a.CreatedAt < cutoff {
-				del = append(del, append([]byte(nil), k...))
+			if err := json.Unmarshal(v, &a); err == nil {
+				a.normalize()
+				if a.LastAt < cutoff {
+					del = append(del, append([]byte(nil), k...))
+					if a.Acked == 0 {
+						delUnacked++
+					}
+				}
 			}
 		}
 		for _, k := range del {
@@ -387,17 +473,24 @@ func (m *MetaStore) AlertsPrune(cutoff float64) error {
 				return err
 			}
 		}
-		return nil
+		seq := tx.Bucket(bktSeq)
+		return seqPut(seq, keyAlertsUnacked, max(seqGet(seq, keyAlertsUnacked)-delUnacked, 0))
 	})
 }
 
 func (m *MetaStore) AlertsClear() error {
 	return m.db.Update(func(tx *bolt.Tx) error {
-		if err := tx.DeleteBucket(bktAlerts); err != nil {
-			return err
+		for _, name := range [][]byte{bktAlerts, bktAlertOpen} {
+			if tx.Bucket(name) != nil {
+				if err := tx.DeleteBucket(name); err != nil {
+					return err
+				}
+			}
+			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
+				return err
+			}
 		}
-		_, err := tx.CreateBucketIfNotExists(bktAlerts)
-		return err
+		return seqPut(tx.Bucket(bktSeq), keyAlertsUnacked, 0)
 	})
 }
 
@@ -601,16 +694,6 @@ func (m *MetaStore) EventsList(limit int) ([]eventJSON, error) {
 		return nil
 	})
 	return out, err
-}
-
-func (m *MetaStore) EventsClear() error {
-	return m.db.Update(func(tx *bolt.Tx) error {
-		if err := tx.DeleteBucket(bktEvents); err != nil {
-			return err
-		}
-		_, err := tx.CreateBucketIfNotExists(bktEvents)
-		return err
-	})
 }
 
 // CopyTo writes a consistent point-in-time copy of the store to w via

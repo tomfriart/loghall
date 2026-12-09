@@ -61,8 +61,13 @@ SOAK_FAILED=0
 echo "[soak] building…"
 (cd "$ROOT/go" && go build -o "$BIN" .)
 
+# the UI/API needs a login; use a throwaway password for this run
+SOAK_PASS="soak-$$-$RANDOM"
+AUTH=(-u "admin:$SOAK_PASS")
+
 start_server() {
   BIND_ADDRESS=127.0.0.1 \
+  UI_PASSWORD="$SOAK_PASS" \
   SYSLOG_UDP_PORT=$SYS_PORT SYSLOG_TCP_PORT=$SYS_PORT \
   HTTP_PORT=$HTTP_PORT DATA_DIR="$DATA" RETENTION_DAYS=90 \
   STATIC_DIR="$ROOT/static" \
@@ -103,7 +108,7 @@ PY
 
 do_backup() { # tag
   local resp
-  resp=$(curl -fsS -m 300 -X POST "$BASE_URL/api/maintenance/backup" || echo '{"ok":false}')
+  resp=$(curl -fsS -m 300 "${AUTH[@]}" -X POST "$BASE_URL/api/maintenance/backup" || echo '{"ok":false}')
   echo "$resp" | grep -q '"ok": *true' || { echo "[soak] backup failed: $resp" >&2; return 1; }
   local path
   path=$(echo "$resp" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("path",""))')
@@ -177,7 +182,7 @@ wait "$LOADGEN_PID" 2>/dev/null || true
 LOADGEN_PID=""
 sleep 10 # let writers drain
 sample final
-STATS_TOTAL=$(curl -fsS -m 15 "$BASE_URL/api/stats" 2>/dev/null \
+STATS_TOTAL=$(curl -fsS -m 15 "${AUTH[@]}" "$BASE_URL/api/stats" 2>/dev/null \
   | python3 -c 'import json,sys; print(json.load(sys.stdin).get("total", 0))' 2>/dev/null || echo 0)
 
 # graceful stop → clean shutdown must complete

@@ -31,6 +31,25 @@ async function apiFetch(url, opts) {
   }
 }
 
+// postJSON sends a change and shows the server's reason when it is refused
+// (e.g. an invalid allowlist entry). Returns the response or null.
+async function postJSON(url, body) {
+  try {
+    const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body) });
+    if (!r.ok) {
+      let msg = r.status + " " + r.statusText;
+      try { msg = (await r.json()).error || msg; } catch {}
+      alert("Not saved: " + msg);
+      return null;
+    }
+    return r;
+  } catch (e) {
+    alert("Not saved: " + e);
+    return null;
+  }
+}
+
 let displayCfg = { tz: "", time_format: "24", date_format: "ymd" };
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme === "light" ? "light" : "dark";
@@ -92,6 +111,7 @@ function readFilters() {
   f.fac = $("f-fac").value;
   f.host = $("f-host").value;
   f.app = $("f-app").value;
+  reconnectStream(); // the server filters the live stream
 }
 
 function filterParams(limit) {
@@ -234,8 +254,11 @@ function hasActiveFilters() {
 function openDrawer(e) {
   const s = SEV[e.severity] || SEV[6];
   let sd = "";
-  if (e.structured) {
-    try { sd = JSON.stringify(JSON.parse(e.structured), null, 2); } catch { sd = e.structured; }
+  if (e.structured) { // an object (older servers: a JSON string)
+    try {
+      const v = typeof e.structured === "string" ? JSON.parse(e.structured) : e.structured;
+      sd = JSON.stringify(v, null, 2);
+    } catch { sd = String(e.structured); }
   }
   $("drawer-body").innerHTML = `
     <div class="kv">
@@ -265,7 +288,9 @@ function openAlertDrawer(a) {
       <span class="k">Rule</span><span class="v">${esc(a.rule_name)}</span>
       <span class="k">Severity</span><span class="v"><span class="sev-tag" style="background:var(${s.c})">${s.n}</span> (${a.severity})</span>
       <span class="k">Host</span><span class="v">${esc(a.host)}</span>
+      ${a.app ? `<span class="k">App</span><span class="v">${esc(a.app)}</span>` : ""}
       <span class="k">Time</span><span class="v">${fmtT(a.created_at)}</span>
+      ${(a.count || 1) > 1 ? `<span class="k">Repeats</span><span class="v">${a.count.toLocaleString()} times, last ${fmtT(a.last_at)}</span>` : ""}
       <span class="k">Alert ID</span><span class="v">${a.id}</span>
     </div>
     <div class="btn-row" style="margin-bottom:12px">
@@ -325,16 +350,33 @@ function disconnectStream() {
   $("live-dot").classList.add("off");
 }
 
+/* The server filters the live stream with the same filters as /api/logs
+   (sent as query parameters) and, each 100 ms, sends "counts" (all rows by
+   severity band, for the pulse), "logs" (newest matching rows) and "skip"
+   (matching rows it left out). An older server ignores the parameters and
+   sends every row, so rows are still filtered and counted here until the
+   first "counts" event shows the server does it. */
+let serverCounts = false;
+let streamKey = null;
 function connectStream() {
   if (es) return;
-  es = new EventSource("/api/stream");
+  const p = filterParams();
+  streamKey = p.toString();
+  es = new EventSource("/api/stream" + (streamKey ? "?" + streamKey : ""));
   es.onopen = () => $("live-dot").classList.remove("off");
   es.onerror = () => $("live-dot").classList.add("off"); // EventSource auto-reconnects
+  es.addEventListener("counts", ev => {
+    serverCounts = true;
+    const c = JSON.parse(ev.data), counts = state.secCounts[state.secCounts.length - 1];
+    for (let b = 0; b < 3; b++) counts[b] += c[b] || 0;
+  });
+  es.addEventListener("skip", ev => { skipped += +ev.data || 0; });
   es.addEventListener("logs", ev => {
     const entries = JSON.parse(ev.data);
+    if (!Array.isArray(entries)) return;
     const counts = state.secCounts[state.secCounts.length - 1];
     for (const e of entries) {
-      counts[e.severity <= 3 ? 0 : e.severity === 4 ? 1 : 2]++;
+      if (!serverCounts) counts[e.severity <= 3 ? 0 : e.severity === 4 ? 1 : 2]++;
       if (!state.paused && matchesFilters(e)) pending.push(e);
     }
     // Never let the buffer grow without bound during a flood.
@@ -343,7 +385,19 @@ function connectStream() {
       pending = pending.slice(-RENDER_MAX_PER_FLUSH);
     }
   });
-  es.addEventListener("alerts", ev => refreshAlertBadge(JSON.parse(ev.data).length));
+  // new alerts: an array (older servers: one object per alert)
+  es.addEventListener("alerts", ev => {
+    const d = JSON.parse(ev.data);
+    refreshAlertBadge(Array.isArray(d) ? d.length : 1);
+  });
+}
+
+// reconnectStream re-subscribes when the filters change (the server
+// filters the stream).
+function reconnectStream() {
+  if (!es || filterParams().toString() === streamKey) return;
+  disconnectStream();
+  connectStream();
 }
 
 function flushPending() {
@@ -493,7 +547,7 @@ async function loadHosts() {
     return `<tr class="click" data-host="${esc(h.host)}">
       <td class="t-host">${esc(h.host)}</td>
       <td>${h.c.toLocaleString()}</td>
-      <td>${h.avg_per_min.toLocaleString()} /min</td>
+      <td title="messages per minute between first and last seen">${h.avg_per_min.toLocaleString()} /min</td>
       <td><span class="sev-tag" style="background:var(${s.c})">${s.n}</span></td>
       <td class="t-time">${ago(h.last_seen)}</td>
       <td>
@@ -520,9 +574,12 @@ function refreshAlertBadgeCount(n) {
   $("alert-badge").classList.toggle("show", n > 0);
   $("tab-alert-n").textContent = n > 0 ? "(" + n + ")" : "";
 }
+let alertsReload = null;
 async function refreshAlertBadge(n) {
   if (n && state.lastStats) refreshAlertBadgeCount(state.lastStats.unacked_alerts += n);
-  if (currentView === "alerts") loadAlerts();
+  // one list refresh per burst of alert events
+  if (currentView === "alerts" && !alertsReload)
+    alertsReload = setTimeout(() => { alertsReload = null; loadAlerts(); }, 1000);
 }
 
 async function loadAlerts() {
@@ -543,10 +600,11 @@ async function loadAlerts() {
       <div class="alert-host-items" hidden>`;
     for (const a of list) {
       const s = SEV[a.severity] || SEV[6];
-      html += `<div class="alert-item" style="border-left-color:var(${s.c})" data-alert='${JSON.stringify({id:a.id,rule_name:a.rule_name,message:a.message,host:a.host,severity:a.severity,created_at:a.created_at}).replace(/'/g,"&#39;")}'>
-        <div class="alert-item-head"><b>${esc(a.rule_name)}</b> — ${esc(a.message)}</div>
+      const n = a.count || 1;
+      html += `<div class="alert-item" style="border-left-color:var(${s.c})" data-alert='${JSON.stringify({id:a.id,rule_name:a.rule_name,message:a.message,host:a.host,app:a.app,severity:a.severity,created_at:a.created_at,count:n,last_at:a.last_at,log_id:a.log_id}).replace(/'/g,"&#39;")}'>
+        <div class="alert-item-head"><b>${esc(a.rule_name)}</b>${n > 1 ? ` <span class="alert-host-count" title="repeats grouped into this alert">×${n.toLocaleString()}</span>` : ""} — ${esc(a.message)}</div>
         <div class="alert-item-foot">
-          <span class="meta">${SEV[a.severity]?.n ?? a.severity} · ${fmtT(a.created_at)}</span>
+          <span class="meta">${SEV[a.severity]?.n ?? a.severity}${a.app ? " · " + esc(a.app) : ""} · ${fmtT(a.created_at)}${n > 1 && a.last_at ? " → " + fmtT(a.last_at) : ""}</span>
           <button class="btn alert-ack-btn" data-ack-alert="${a.id}">Ack</button>
         </div>
       </div>`;
@@ -561,9 +619,10 @@ async function loadAlerts() {
       <td>${SEV[r.max_severity]?.n ?? r.max_severity}</td>
       <td>${esc(r.host) || "any"}</td>
       <td>${esc(r.app) || "any"}</td>
+      <td>${r.cooldown_s == null ? "—" : r.cooldown_s ? r.cooldown_s + " s" : "off"}</td>
       <td><button class="btn danger" data-del-rule="${r.id}">Delete</button></td>
     </tr>`).join("") ||
-    '<tr><td colspan="6" style="color:var(--muted)">No rules yet.</td></tr>';
+    '<tr><td colspan="7" style="color:var(--muted)">No rules yet.</td></tr>';
   // populate rule host/app dropdowns
   const hosts2 = await (await apiFetch("/api/hosts")).json();
   const apps2 = await (await apiFetch("/api/apps")).json();
@@ -605,7 +664,8 @@ async function loadSvcLog() {
 
 async function loadSettings() {
   const [h, cfg, hr, sr, sf] = await Promise.all([
-    apiFetch("/api/health").then(r => r ? r.json() : {}),
+    // 503 still carries the health report (with "problem")
+    fetch("/api/health").then(r => r.json()).catch(() => ({})),
     apiFetch("/api/settings").then(r => r ? r.json() : {}),
     apiFetch("/api/retention/hosts").then(r => r ? r.json() : []),
     apiFetch("/api/retention/severities").then(r => r ? r.json() : []),
@@ -616,12 +676,16 @@ async function loadSettings() {
     <span class="k">Version</span><span class="v">loghall ${esc(h.version)}${h.build ? " · build " + esc(String(h.build)) + (h.build_date ? " · " + esc(h.build_date) : "") : ""}</span>
     <span class="k">Server time</span><span class="v">${fmtT(h.time)}</span>
     <span class="k">Search</span><span class="v">Embedded LogsQL</span>
+    <span class="k">Status</span><span class="v">${h.ok === false
+      ? `<span style="color:var(--sev1)">${esc(h.problem || "unhealthy")}</span>`
+      : "healthy"}${h.write_errors ? ` · ${h.write_errors.toLocaleString()} write errors (${(h.rows_lost ?? 0).toLocaleString()} rows lost)` : ""}</span>
     <span class="k">Stored messages</span><span class="v">${(s.total ?? 0).toLocaleString()}</span>
-    <span class="k">Dropped</span><span class="v">${s.dropped ?? 0}</span>`;
+    <span class="k">Dropped</span><span class="v">${(h.dropped ?? s.dropped ?? 0).toLocaleString()}${h.queue_max_bytes ? ` (queue ${fmtBytes(h.queue_bytes)} of ${fmtBytes(h.queue_max_bytes)})` : ""}</span>`;
 
   const d = cfg.disk, dbB = cfg.db_bytes;
   $("storage-kv").innerHTML = `
     <span class="k">Log database</span><span class="v">${fmtBytes(dbB)}</span>
+    ${cfg.backup_bytes != null ? `<span class="k">Backups</span><span class="v">${fmtBytes(cfg.backup_bytes)}</span>` : ""}
     <span class="k">Disk free</span><span class="v">${fmtBytes(d.free)} of ${fmtBytes(d.total)}</span>`;
   if (d.total > 0) {
     $("bar-db").style.width = Math.max(0.5, dbB / d.total * 100) + "%";
@@ -629,7 +693,17 @@ async function loadSettings() {
   }
 
   $("s-days").value = cfg.retention_days;
-  $("s-compress").value = cfg.compress_after_days ?? 0;
+
+  // notifications (servers without them return no "notify")
+  const nt = cfg.notify;
+  $("notify-panel").hidden = !nt;
+  if (nt) {
+    $("nt-url").value = nt.url || "";
+    $("nt-format").value = nt.format || "json";
+    $("nt-status").innerHTML = nt.url
+      ? `<span class="k">Sent</span><span class="v">${(nt.sent ?? 0).toLocaleString()} · ${(nt.failed ?? 0).toLocaleString()} failed${nt.last_error ? ` · <span style="color:var(--sev1)">${esc(nt.last_error)}</span>` : ""}</span>`
+      : "";
+  }
 
   // per-severity retention
   if ($("sr-sev").options.length === 0)
@@ -792,7 +866,7 @@ async function loadHist(reset) {
     $("h-empty").hidden = h.loaded > 0;
     if (h.loaded === 0)
       $("h-empty").textContent = state.filters.q
-        ? "No entries match. Note: text search does not cover compressed entries — clear the search text to browse them."
+        ? "No entries match this search in this range."
         : "No entries in this range.";
     updateHistCount();
   } finally {
@@ -1702,12 +1776,13 @@ $("alerts-list").addEventListener("click", async e => {
 $("btn-rule-add").addEventListener("click", async () => {
   const name = $("r-name").value.trim();
   if (!name) { $("r-name").focus(); return; }
-  await apiFetch("/api/rules", { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      name, pattern: $("r-pattern").value, is_regex: $("r-regex").checked,
-      max_severity: +$("r-sev").value, host: $("r-host").value, app: $("r-app").value,
-    }) });
-  $("r-name").value = ""; $("r-pattern").value = "";
+  const rule = {
+    name, pattern: $("r-pattern").value, is_regex: $("r-regex").checked,
+    max_severity: +$("r-sev").value, host: $("r-host").value, app: $("r-app").value,
+  };
+  if ($("r-cooldown").value !== "") rule.cooldown_s = +$("r-cooldown").value;
+  if (!await postJSON("/api/rules", rule)) return;
+  $("r-name").value = ""; $("r-pattern").value = ""; $("r-cooldown").value = "";
   loadAlerts();
 });
 document.addEventListener("click", async e => {
@@ -1715,9 +1790,8 @@ document.addEventListener("click", async e => {
   if (id) { await apiFetch("/api/rules/" + id, { method: "DELETE" }); loadAlerts(); }
 });
 $("btn-rebuild").addEventListener("click", async () => {
-  if (!confirm("Rebuild all statistics from the stored logs?\nSafe to run any time; may take a while on very large databases.")) return;
   await apiFetch("/api/maintenance/rebuild-stats", { method: "POST" });
-  alert("Rebuild started in the background. Watch the service log for completion.");
+  setTimeout(loadStats, 1500);
 });
 $("btn-clear").addEventListener("click", async () => {
   if (!confirm("Delete ALL stored logs and alerts? This cannot be undone.")) return;
@@ -1735,48 +1809,52 @@ $("btn-theme").addEventListener("click", async () => {
 $("btn-save-display").addEventListener("click", async () => {
   displayCfg = { tz: $("s-tz").value, time_format: $("s-clock").value,
                  date_format: $("s-date").value };
-  await apiFetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(displayCfg) });
+  await postJSON("/api/settings", displayCfg);
   buildTimeFmt();
   loadSettings();          // re-render server-time row in the new format
   loadHistory(false);      // live backlog re-renders with new timestamps
 });
 $("btn-save-retention").addEventListener("click", async () => {
-  await apiFetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ retention_days: +$("s-days").value,
-                           compress_after_days: +$("s-compress").value }) });
+  await postJSON("/api/settings", { retention_days: +$("s-days").value });
   loadSettings(); loadStats();
 });
 $("btn-sr-add").addEventListener("click", async () => {
   const days = +$("sr-days").value;
   if (!days) { $("sr-days").focus(); return; }
-  await apiFetch("/api/retention/severities", { method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ severity: +$("sr-sev").value, days }) });
+  if (!await postJSON("/api/retention/severities", { severity: +$("sr-sev").value, days })) return;
   $("sr-days").value = "";
   loadSettings();
 });
 $("btn-save-fw").addEventListener("click", async () => {
-  await apiFetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      forward_enabled: $("fw-on").checked ? "1" : "0",
-      forward_host: $("fw-host").value.trim(),
-      forward_port: +$("fw-port").value || 514,
-      forward_proto: $("fw-proto").value,
-      forward_min_severity: +$("fw-sev").value,
-    }) });
+  await postJSON("/api/settings", {
+    forward_enabled: $("fw-on").checked ? "1" : "0",
+    forward_host: $("fw-host").value.trim(),
+    forward_port: +$("fw-port").value || 514,
+    forward_proto: $("fw-proto").value,
+    forward_min_severity: +$("fw-sev").value,
+  });
   loadSettings();
 });
 $("btn-save-allow").addEventListener("click", async () => {
-  await apiFetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ allow_cidrs: $("s-allow").value.trim() }) });
+  await postJSON("/api/settings", { allow_cidrs: $("s-allow").value.trim() });
+  loadSettings();
+});
+$("btn-save-notify").addEventListener("click", async () => {
+  await postJSON("/api/settings", { notify_url: $("nt-url").value.trim(), notify_format: $("nt-format").value });
+  loadSettings();
+});
+$("btn-test-notify").addEventListener("click", async () => {
+  if (!await postJSON("/api/settings", { notify_url: $("nt-url").value.trim(), notify_format: $("nt-format").value })) return;
+  const r = await fetch("/api/notify/test", { method: "POST" });
+  let msg = "Test notification sent.";
+  if (!r.ok) { try { msg = "Test failed: " + (await r.json()).error; } catch { msg = "Test failed: HTTP " + r.status; } }
+  alert(msg);
   loadSettings();
 });
 $("btn-hr-add").addEventListener("click", async () => {
   const host = $("hr-host").value.trim(), days = +$("hr-days").value;
   if (!host || !days) { (!host ? $("hr-host") : $("hr-days")).focus(); return; }
-  await apiFetch("/api/retention/hosts", { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ host, days }) });
+  if (!await postJSON("/api/retention/hosts", { host, days })) return;
   $("hr-host").value = ""; $("hr-days").value = "";
   loadSettings();
 });

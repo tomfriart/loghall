@@ -172,18 +172,20 @@
       <div class="empty" id="alerts-empty" hidden>No alerts. Create a rule below to get notified.</div>
 
       <div class="panel-h">Alert rules</div>
-      <p style="color:var(--muted);font-size:12px">A rule fires when an incoming message matches every condition it sets. Matches appear here and as a badge in the header.</p>
+      <p style="color:var(--muted);font-size:12px">A rule fires when an incoming message matches every condition it sets. Matches appear here and as a badge in the header.
+        Repeats of a rule on the same host are grouped into the open alert (shown as ×N) while they keep coming within the grouping window; acknowledging it starts a new one.</p>
       <div class="rule-form">
         <input class="field" id="r-name" placeholder="Rule name (required)">
         <input class="field" id="r-pattern" placeholder="Text or regex to match">
         <select class="field" id="r-sev"></select>
 <select class="field" id="r-host"><option value="">any host</option></select>
 <select class="field" id="r-app"><option value="">any app</option></select>
+        <input class="field" id="r-cooldown" type="number" min="0" max="86400" placeholder="Group repeats (s, default 60, 0 = off)" title="Repeats within this many seconds of the previous one raise the open alert's count instead of creating a new alert">
         <label class="sev-row"><input type="checkbox" id="r-regex"> regex</label>
         <button class="btn primary" id="btn-rule-add">Add rule</button>
       </div>
       <table class="plain">
-        <thead><tr><th>Name</th><th>Pattern</th><th>Severity ≥</th><th>Host</th><th>App</th><th></th></tr></thead>
+        <thead><tr><th>Name</th><th>Pattern</th><th>Severity ≥</th><th>Host</th><th>App</th><th>Grouping</th><th></th></tr></thead>
         <tbody id="rules-body"></tbody>
       </table>
     </div>
@@ -233,18 +235,15 @@
           <div class="panel-h">Retention</div>
           <p style="color:var(--muted);font-size:12px;margin-bottom:8px">
             Entries older than the global retention are deleted automatically.
-            Per-host rules override the global value for that host only.</p>
-          <div class="rule-form" style="grid-template-columns:1fr 1fr auto">
+            Per-host rules override the global value for that host only.
+            The longest retention in effect is applied per whole day (an entry may
+            stay up to a day longer); shorter per-host and per-severity rules are
+            exact. Changes apply within a few seconds of saving.</p>
+          <div class="rule-form" style="grid-template-columns:1fr auto">
             <div><div class="f-label">Global retention (days)</div>
               <input class="field" id="s-days" type="number" min="1" max="3650"></div>
-            <div><div class="f-label">Compress after (days, 0 = off)</div>
-              <input class="field" id="s-compress" type="number" min="0" max="3650"></div>
             <div style="align-self:end"><button class="btn primary" id="btn-save-retention">Save</button></div>
           </div>
-          <p style="color:var(--muted);font-size:12px;margin:4px 0 8px">
-            Compression shrinks the message text of entries older than the horizon
-            and removes them from the full-text index — they stay browsable and
-            exportable, but text search only covers the uncompressed window.</p>
           <div class="rule-form" style="grid-template-columns:2fr 1fr auto">
 <select class="field" id="hr-host"><option value="">Select host…</option></select>
             <input class="field" id="hr-days" type="number" min="1" max="3650" placeholder="Days">
@@ -304,30 +303,51 @@
           <p style="color:var(--muted);font-size:12px;margin-bottom:8px">
             Comma-separated IPs or CIDR ranges allowed to send syslog
             (e.g. <span style="font-family:var(--mono)">10.0.0.0/8, 192.168.1.50</span>).
-            Empty = accept from anywhere. The web UI is not affected.</p>
+            Empty = accept from anywhere. The web UI is not affected. A list
+            with an invalid entry is refused, so a typo cannot lock out senders.</p>
           <div class="rule-form" style="grid-template-columns:1fr auto">
             <input class="field" id="s-allow" placeholder="empty = allow all senders">
             <button class="btn primary" id="btn-save-allow">Save</button>
           </div>
           <div class="kv"><span class="k">Rejected packets</span><span class="v" id="allow-rejected">0</span></div>
 
+          <div id="notify-panel" hidden>
+            <div class="panel-h">Notifications</div>
+            <p style="color:var(--muted);font-size:12px;margin-bottom:8px">
+              Send new alerts to a web hook: an <b>ntfy</b> topic URL
+              (<span style="font-family:var(--mono)">https://ntfy.sh/my-topic</span>), a <b>Gotify</b>
+              message URL with its app token
+              (<span style="font-family:var(--mono)">https://gotify.lan/message?token=…</span>) or any
+              URL that accepts a <b>JSON</b> POST. Repeats grouped into an open alert
+              are not sent again. Empty = off.</p>
+            <div class="rule-form" style="grid-template-columns:3fr 1fr auto auto">
+              <input class="field" id="nt-url" placeholder="https://ntfy.sh/my-topic">
+              <select class="field" id="nt-format">
+                <option value="json">JSON</option>
+                <option value="ntfy">ntfy</option>
+                <option value="gotify">Gotify</option>
+              </select>
+              <button class="btn primary" id="btn-save-notify">Save</button>
+              <button class="btn" id="btn-test-notify">Send test</button>
+            </div>
+            <div class="kv" id="nt-status"></div>
+          </div>
+
           <div class="panel-h">Service log</div>
           <p style="color:var(--muted);font-size:12px;margin-bottom:8px">
-            Background-service events: crashes and recoveries of the writer,
-            retention, backfill, counter resync, listeners and forwarder. The
-            newest 100 are shown; 500 are kept.</p>
+            Server events: start-up, storage write errors, messages dropped
+            because the ingest queue was full, and days removed by retention.
+            The newest 100 are shown; 500 are kept.</p>
           <div id="svc-log" style="max-height:420px;overflow-y:auto;border:1px solid var(--border);border-radius:4px;padding:6px 10px;font-family:var(--mono);font-size:12px"></div>
 
           <div class="panel-h">Maintenance</div>
           <p style="color:var(--muted);font-size:12px;margin-bottom:10px">
-            <b>Rebuild statistics</b> recomputes all charts, host counts and totals
-            from the raw stored logs — use it if the dashboard, hosts view or the
-            History density chart disagree with what is actually stored (e.g. after
-            upgrading from an older version). Runs in the background; logs never
-            stop being ingested. Completion appears in the service log above.
+            Charts, host counts and totals are computed from the stored logs when
+            they are shown. Only the total of stored messages is cached for a few
+            seconds; <b>Recount total</b> refreshes it now.
           </p>
           <div class="btn-row" style="margin-bottom:14px">
-            <button class="btn" id="btn-rebuild">Rebuild statistics</button>
+            <button class="btn" id="btn-rebuild">Recount total</button>
           </div>
           <p style="color:var(--muted);font-size:12px;margin-bottom:10px">
             Ports and defaults are configured with environment variables — see the README.
