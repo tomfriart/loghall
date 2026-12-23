@@ -473,6 +473,21 @@ func (m *MetaStore) AlertsPrune(cutoff float64) error {
 				return err
 			}
 		}
+		// the open-alert index: entries whose alert is gone (pruned here, or
+		// dropped by the cap in AlertsAdd)
+		open := tx.Bucket(bktAlertOpen)
+		del = del[:0]
+		oc := open.Cursor()
+		for k, v := oc.First(); k != nil; k, v = oc.Next() {
+			if b.Get(v) == nil {
+				del = append(del, append([]byte(nil), k...))
+			}
+		}
+		for _, k := range del {
+			if err := open.Delete(k); err != nil {
+				return err
+			}
+		}
 		seq := tx.Bucket(bktSeq)
 		return seqPut(seq, keyAlertsUnacked, max(seqGet(seq, keyAlertsUnacked)-delUnacked, 0))
 	})

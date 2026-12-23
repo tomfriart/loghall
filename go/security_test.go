@@ -393,3 +393,16 @@ func hostCounts(db *Database) map[string]int64 {
 	}
 	return out
 }
+
+// Log text is untrusted. Should a page ever fail to escape it, the browser
+// must still refuse to run it.
+func TestWebUIForbidsInlineScripts(t *testing.T) {
+	api := &APIServer{staticDir: filepath.Join("..", "static")}
+	for _, p := range []string{"/", "/index.html", "/static/app.js"} {
+		csp := apiCall(t, api, "GET", p, "").Header().Get("Content-Security-Policy")
+		if !strings.Contains(csp, "script-src 'self'") || !strings.Contains(csp, "default-src 'self'") ||
+			strings.Contains(strings.SplitN(csp, "style-src", 2)[0], "unsafe") {
+			t.Errorf("%s: Content-Security-Policy = %q", p, csp)
+		}
+	}
+}

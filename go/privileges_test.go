@@ -143,3 +143,75 @@ func TestDropPrivileges(t *testing.T) {
 		t.Fatalf("after drop: %q, want %q", got, want)
 	}
 }
+
+// BACKUP_DIR can be a folder shared with other apps: only loghall's own
+// backups (and a new or empty folder) may change hands.
+func TestBackupFolderKeepsOtherFilesOwners(t *testing.T) {
+	needRoot(t)
+	shared := t.TempDir()
+	os.Chown(shared, 1234, 1234)
+	mine := filepath.Join(shared, "1790771923", "logstorage")
+	theirs := filepath.Join(shared, "photos")
+	for _, d := range []string{mine, theirs} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	os.WriteFile(filepath.Join(theirs, "1.jpg"), nil, 0o644)
+	os.Chown(filepath.Join(theirs, "1.jpg"), 1234, 1234)
+	if err := ownBackupDir(shared, 99, 100); err != nil {
+		t.Fatal(err)
+	}
+	for p, o := range owners(t, shared) {
+		want := [2]uint32{99, 100}
+		switch p {
+		case shared, filepath.Join(theirs, "1.jpg"):
+			want = [2]uint32{1234, 1234}
+		case theirs:
+			want = [2]uint32{0, 0}
+		}
+		if o != want {
+			t.Errorf("%s owned by %v, want %v", p, o, want)
+		}
+	}
+}
+
+func TestNewBackupFolderIsGivenToRunUser(t *testing.T) {
+	needRoot(t)
+	empty, missing := t.TempDir(), filepath.Join(t.TempDir(), "a", "backups")
+	for _, d := range []string{empty, missing} {
+		if err := ownBackupDir(d, 99, 100); err != nil {
+			t.Fatal(err)
+		}
+		if o := owners(t, d)[d]; o != [2]uint32{99, 100} {
+			t.Errorf("%s owned by %v, want 99:100", d, o)
+		}
+	}
+}
+
+func TestOwnTreeFollowsASymlinkedDataDir(t *testing.T) {
+	needRoot(t)
+	real := filepath.Join(t.TempDir(), "real")
+	os.MkdirAll(real, 0o755)
+	os.WriteFile(filepath.Join(real, "meta.db"), nil, 0o644)
+	link := filepath.Join(t.TempDir(), "data")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := ownTree(link, 99, 100); err != nil {
+		t.Fatal(err)
+	}
+	for p, o := range owners(t, real) {
+		if o != [2]uint32{99, 100} {
+			t.Errorf("%s owned by %v, want 99:100", p, o)
+		}
+	}
+}
+
+// Groups added with docker --group-add give access to shared folders and
+// must survive the switch; root's own group must not.
+func TestAddedGroupsAreKept(t *testing.T) {
+	if got := fmt.Sprint(runGroups(100, []int{0, 100, 281, 5000})); got != "[100 281 5000]" {
+		t.Fatalf("groups = %s, want [100 281 5000]", got)
+	}
+}

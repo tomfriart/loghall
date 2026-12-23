@@ -244,6 +244,13 @@ func (s *APIServer) handleStatic(w http.ResponseWriter, r *http.Request) {
 	s.serveStatic(w, r.PathValue("path"))
 }
 
+// contentSecurityPolicy lets the UI run only its own script file. Log text
+// comes from the network: should the page ever fail to escape it, the browser
+// still refuses to run it. Inline styles are used throughout the UI.
+const contentSecurityPolicy = "default-src 'self'; script-src 'self'; " +
+	"style-src 'self' 'unsafe-inline'; img-src 'self' data:; " +
+	"object-src 'none'; base-uri 'none'; form-action 'self'"
+
 // serveStatic serves name from the static directory. fs.ValidPath rejects
 // "..", absolute paths and empty elements, and os.DirFS never leaves its
 // root, so no request can read a file outside the static directory.
@@ -264,5 +271,6 @@ func (s *APIServer) serveStatic(w http.ResponseWriter, name string) {
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", contentSecurityPolicy)
 	w.Write(data)
 }

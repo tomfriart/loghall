@@ -90,9 +90,19 @@ type Database struct {
 
 	// addRows persists a batch (storage.MustAddRows); diskUsage reports the
 	// data volume (total, free). Both are fields so tests can simulate a
-	// failing disk; they are set once in NewDatabase.
-	addRows   func(*logstorage.LogRows)
-	diskUsage func() (total, free int64, err error)
+	// failing disk; they are set once in NewDatabase. backupDiskUsage is
+	// diskUsage for the volume the backups go to.
+	addRows         func(*logstorage.LogRows)
+	diskUsage       func() (total, free int64, err error)
+	backupDiskUsage func() (total, free int64, err error)
+
+	// minFreeDisk: below this much free space nothing is stored, see
+	// diskHasRoom. storePaused is set while that is the case.
+	minFreeDisk                  int64
+	diskMu                       sync.Mutex
+	diskCheckedAt                time.Time // guarded by diskMu, like the next two
+	storedUnchecked, avgRowBytes int64     // see noteStored
+	storePaused                  atomic.Bool
 
 	// writeGate: writers hold it shared while adding rows; a backup holds
 	// it exclusively while it snapshots (see quiesceWrites).
@@ -139,6 +149,12 @@ func (r rule) cooldown() int {
 	return *r.CooldownS
 }
 
+// flushInterval is how often rows in memory are written to disk. Each flush
+// creates and syncs a set of small files however few rows there are, so this
+// decides how much a quiet server wears an SSD. Rows are searchable right
+// away; a crash or power cut loses at most the last interval.
+const flushInterval = 5 * time.Second
+
 func NewDatabase(cfg config, bCast *Broadcaster) (*Database, error) {
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
 		return nil, fmt.Errorf("data dir: %w", err)
@@ -156,11 +172,20 @@ func NewDatabase(cfg config, bCast *Broadcaster) (*Database, error) {
 		// Retention is enforced by our own override-aware purge loop (delete
 		// tasks), so the uniform storage-level retention is effectively off.
 		Retention:     100 * 365 * 24 * time.Hour,
-		FlushInterval: time.Second,
+		FlushInterval: flushInterval,
 	})
 	if err != nil {
 		meta.Close()
 		return nil, err
+	}
+
+	// A backup cut short by a crash leaves its snapshots behind, and those
+	// keep the disk space of logs that are deleted later.
+	for _, p := range stor.PartitionSnapshotList() {
+		log.Printf("removing leftover backup snapshot %s", p)
+		if err := stor.PartitionSnapshotDelete(p); err != nil {
+			log.Printf("leftover snapshot: %v", err)
+		}
 	}
 
 	tid, err := logstorage.ParseTenantID("0:0")
@@ -191,6 +216,11 @@ func NewDatabase(cfg config, bCast *Broadcaster) (*Database, error) {
 	}
 	db.addRows = stor.MustAddRows
 	db.diskUsage = func() (int64, int64, error) { return getDiskUsage(db.cfg.DataDir) }
+	db.backupDiskUsage = func() (int64, int64, error) { return getDiskUsage(db.cfg.BackupDir) }
+	db.minFreeDisk = cfg.MinFreeDisk
+	if db.minFreeDisk <= 0 {
+		db.minFreeDisk = defaultMinFreeDisk
+	}
 	db.retentionDays.Store(int64(cfg.RetentionDays))
 	db.applySettings()
 	db.loadSevFilters()
@@ -486,8 +516,76 @@ func (db *Database) noteWriteError(err error, lost int, failing bool) {
 	}
 }
 
-// lowDiskBytes: below this much free space the server reports unhealthy.
-const lowDiskBytes = 512 << 20
+// diskCheckEvery bounds how often the free space is read, and how long it
+// takes to notice that there is room again.
+const diskCheckEvery = 250 * time.Millisecond
+
+// noteStored keeps track of what was handed to the storage engine since the
+// last look at the disk.
+func (db *Database) noteStored(entries []logEntry) {
+	n := int64(0)
+	for i := range entries {
+		n += int64(len(entries[i].Message)+100*len(entries[i].Structured)) + 200 // 200: the other fields
+	}
+	db.diskMu.Lock()
+	db.storedUnchecked += n
+	db.avgRowBytes = n / int64(len(entries))
+	db.diskMu.Unlock()
+}
+
+// notOnDisk is about how much the storage engine holds in memory. It writes
+// that out within flushInterval even if it doesn't fit. Rows it has not
+// compressed yet count in full.
+func (db *Database) notOnDisk() int64 {
+	var ss logstorage.StorageStats
+	db.storage.UpdateStats(&ss)
+	return int64(ss.CompressedInmemorySize) + int64(ss.PendingRows)*db.avgRowBytes
+}
+
+// diskHasRoom reports whether rows may be stored. The storage engine ends
+// the whole process when a write fails for lack of space, so storing stops
+// while minFreeDisk is still left, after what is yet to be written out. It
+// resumes a little above that, so it does not flap around the limit.
+func (db *Database) diskHasRoom() bool {
+	db.diskMu.Lock()
+	defer db.diskMu.Unlock()
+	paused := db.storePaused.Load()
+	if time.Since(db.diskCheckedAt) < diskCheckEvery && db.storedUnchecked < db.minFreeDisk/16 {
+		return !paused
+	}
+	db.diskCheckedAt, db.storedUnchecked = time.Now(), 0
+	_, free, err := db.diskUsage()
+	free -= db.notOnDisk()
+	need := db.minFreeDisk
+	if paused {
+		need += need / 8
+	}
+	low := err == nil && free < need
+	if low == paused {
+		return !low
+	}
+	db.storePaused.Store(low)
+	level, msg := "info", fmt.Sprintf("storing resumed: %d MiB free", free>>20)
+	if low {
+		level, msg = "error", fmt.Sprintf("disk almost full (%d MiB free, %d MiB is kept free): "+
+			"new messages wait in memory until there is room", free>>20, db.minFreeDisk>>20)
+	}
+	log.Print(msg)
+	db.LogEvent("storage", level, msg)
+	return !low
+}
+
+// waitForDisk blocks while the disk is nearly full; false if ctx ended first.
+func (db *Database) waitForDisk(ctx context.Context) bool {
+	for !db.diskHasRoom() {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(diskCheckEvery):
+		}
+	}
+	return true
+}
 
 type healthStatus struct {
 	OK             bool   `json:"ok"`
@@ -521,7 +619,7 @@ func (db *Database) Health() healthStatus {
 	}
 	if total, free, err := db.diskUsage(); err == nil {
 		h.DiskFree = free
-		if free < lowDiskBytes || free*100 < total {
+		if free < db.minFreeDisk || free*100 < total || db.storePaused.Load() {
 			h.OK, h.Problem = false, fmt.Sprintf("disk almost full: %d MiB free", free>>20)
 		}
 	}

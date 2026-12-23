@@ -20,6 +20,7 @@ type config struct {
 	UIPassword    string
 	MaxQueueBytes int64  // ingest queue budget in bytes
 	BackupDir     string // where backups go (default <DataDir>/backups)
+	MinFreeDisk   int64  // storing pauses below this much free disk space
 }
 
 func envStr(k, d string) string {
@@ -79,6 +80,10 @@ const defaultUIPassword = "ChangeMe"
 // messages; beyond it new messages are dropped (and counted).
 const defaultQueueBytes = 128 << 20
 
+// defaultMinFreeDisk is kept free on the data volume: storing pauses below
+// it, and the server reports unhealthy.
+const defaultMinFreeDisk = 512 << 20
+
 func loadConfig() config {
 	return config{
 		Bind:          envStr("BIND_ADDRESS", "0.0.0.0"),
@@ -91,5 +96,7 @@ func loadConfig() config {
 		UIPassword:    envStr("UI_PASSWORD", defaultUIPassword),
 		MaxQueueBytes: envBytes("QUEUE_MAX_BYTES", defaultQueueBytes),
 		BackupDir:     os.Getenv("BACKUP_DIR"),
+		// less than 64 MiB would not cover what is being written at any moment
+		MinFreeDisk: max(envBytes("MIN_FREE_DISK", defaultMinFreeDisk), 64<<20),
 	}
 }

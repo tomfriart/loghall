@@ -377,21 +377,19 @@ func parseSyslogFallback(raw string, srcIP string) logEntry {
 				e.App = tm[1]
 				e.Procid = tm[2]
 				e.Message = tm[3]
-			} else {
+			} else if loc := tagNoColonRe.FindStringSubmatchIndex(rest); loc != nil && loc[0] == 0 {
 				// tag[pid] without colon
-				if tm := tagNoColonRe.FindStringSubmatch(rest); tm != nil {
-					e.App = tm[1]
-					e.Procid = tm[2]
-					e.Message = tm[3]
-				} else {
-					// split first word as app, rest as message
-					parts := strings.SplitN(rest, " ", 2)
-					if len(parts) >= 1 {
-						e.App = parts[0]
-					}
-					if len(parts) >= 2 {
-						e.Message = parts[1]
-					}
+				e.App = rest[loc[2]:loc[3]]
+				e.Procid = rest[loc[4]:loc[5]]
+				e.Message = strings.TrimSpace(rest[loc[1]:])
+			} else {
+				// split first word as app, rest as message
+				parts := strings.SplitN(rest, " ", 2)
+				if len(parts) >= 1 {
+					e.App = parts[0]
+				}
+				if len(parts) >= 2 {
+					e.Message = parts[1]
 				}
 			}
 			return e
@@ -440,33 +438,25 @@ func parseSyslogFallback(raw string, srcIP string) logEntry {
 
 	// ── last resort: try tag[pid] or tag: anywhere in the first 200 chars ──
 	if e.App == "" && len(raw) > 0 {
-		searchLimit := 200
-		if searchLimit > len(raw) {
-			searchLimit = len(raw)
+		head := raw[:min(200, len(raw))]
+		// tag[pid]: or tag: at the start, then tag[pid], then "tag: " anywhere
+		loc := tagRe.FindStringSubmatchIndex(head)
+		if loc != nil {
+			loc[1] = loc[6] // up to where the message starts
+		} else if loc = tagNoColonRe.FindStringSubmatchIndex(head); loc == nil {
+			loc = tagColonRe.FindStringSubmatchIndex(head)
 		}
-		haystack := raw[:searchLimit]
-		// try tag[pid]: or tag: first
-		if tm := tagRe.FindStringSubmatch(haystack); tm != nil {
-			e.App = tm[1]
-			e.Procid = tm[2]
-			e.Message = strings.TrimSpace(tm[3])
-			return e
-		}
-		// try tag[pid] without colon (skip past "):" or ":" after it)
-		if tm := tagNoColonRe.FindStringSubmatch(haystack); tm != nil {
-			e.App = tm[1]
-			e.Procid = tm[2]
-			idx := strings.Index(haystack, tm[0])
-			after := haystack[idx+len(tm[0]):]
-			after = strings.TrimLeft(after, ": ")
-			e.Message = strings.TrimSpace(after)
-			return e
-		}
-		// try tag: (no pid)
-		if tm := tagColonRe.FindStringSubmatch(haystack); tm != nil {
-			e.App = tm[1]
-			idx := strings.Index(haystack, tm[0])
-			e.Message = strings.TrimSpace(haystack[idx+len(tm[0]):])
+		if loc != nil {
+			e.App = raw[loc[2]:loc[3]]
+			if len(loc) > 4 && loc[4] >= 0 {
+				e.Procid = raw[loc[4]:loc[5]]
+			}
+			// Only the tag is searched for in the first 200 chars; the message
+			// is the whole rest. With text in front of the tag, the tag is part
+			// of the message, and e.Message (all but the <PRI>) stays as it is.
+			if pri := len(raw) - len(e.Message); strings.TrimSpace(raw[pri:loc[0]]) == "" {
+				e.Message = strings.TrimSpace(strings.TrimLeft(raw[loc[1]:], ": "))
+			}
 			return e
 		}
 	}

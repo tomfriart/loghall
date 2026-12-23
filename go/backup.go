@@ -8,7 +8,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"sync"
 	"time"
@@ -18,6 +17,9 @@ import (
 
 // errBackupBusy is returned when a backup is already running.
 var errBackupBusy = errors.New("backup already in progress")
+
+// errStopping ends a backup when the server shuts down.
+var errStopping = errors.New("server is shutting down")
 
 // backup creates a consistent, restorable copy of the data under
 // <BackupDir>/<unix-ts>/ (BackupDir defaults to <DataDir>/backups):
@@ -29,11 +31,13 @@ var errBackupBusy = errors.New("backup already in progress")
 //  2. copy the snapshot trees + a consistent meta.db (bbolt Tx.WriteTo),
 //     fsyncing every file
 //  3. delete the snapshots, write backup.json LAST (completeness marker),
-//     prune old and incomplete backups
+//     prune old backups
 //
-// Snapshots hardlink immutable part files, so retention deletes racing the
-// copy are safe.
-func (db *Database) backup() (map[string]interface{}, error) {
+// Snapshots hardlink immutable part files, so delete tasks racing the copy
+// are safe. Retention drops whole days including their snapshots, so it
+// waits until the backup is done (purgeMu). A backup that fails removes what
+// it has written.
+func (db *Database) backup() (_ map[string]interface{}, err error) {
 	start := time.Now()
 
 	if !db.backupRunning.CompareAndSwap(false, true) {
@@ -41,10 +45,22 @@ func (db *Database) backup() (map[string]interface{}, error) {
 	}
 	defer db.backupRunning.Store(false)
 
+	// Close waits for bgWG before it closes the storage
+	db.bgWG.Add(1)
+	defer db.bgWG.Done()
+	db.purgeMu.Lock()
+	defer db.purgeMu.Unlock()
+	if isClosed(db.stopCh) {
+		return nil, errStopping
+	}
+
+	// what an interrupted backup left may be the space this one needs
+	db.removeIncompleteBackups()
+
 	// Snapshot creation can panic (Must* helpers); recover so one failed
 	// backup can never take the server down, and always clean up snapshots.
 	var snapPaths []string
-	err := func() (err error) {
+	err = func() (err error) {
 		resume, settled := db.quiesceWrites(quiesceTimeout)
 		defer resume()
 		if !settled {
@@ -70,10 +86,23 @@ func (db *Database) backup() (map[string]interface{}, error) {
 	}
 
 	// materialize: snapshot trees → backup dir (data-dir layout)
+	if err := os.MkdirAll(db.cfg.BackupDir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := db.roomForBackup(snapPaths); err != nil {
+		return nil, err
+	}
 	dst := filepath.Join(db.cfg.BackupDir, strconv.FormatInt(time.Now().Unix(), 10))
 	if err := os.RemoveAll(dst); err != nil { // same-second rerun
 		return nil, err
 	}
+	defer func() {
+		if err != nil {
+			if e := os.RemoveAll(dst); e != nil {
+				log.Printf("backup: cannot remove the failed backup %s: %v", dst, e)
+			}
+		}
+	}()
 	if err := os.MkdirAll(dst, 0o755); err != nil {
 		return nil, err
 	}
@@ -85,7 +114,7 @@ func (db *Database) backup() (map[string]interface{}, error) {
 		if len(day) != 8 {
 			return nil, fmt.Errorf("unexpected snapshot path %q", sp)
 		}
-		f, b, err := copyTree(sp, filepath.Join(dst, "logstorage", "partitions", day))
+		f, b, err := copyTree(db.stopCh, sp, filepath.Join(dst, "logstorage", "partitions", day))
 		if err != nil {
 			return nil, fmt.Errorf("copy snapshot %s: %w", sp, err)
 		}
@@ -134,72 +163,103 @@ func (db *Database) backup() (map[string]interface{}, error) {
 	}
 	syncDir(dst)
 	syncDir(db.cfg.BackupDir)
-	db.pruneBackups(7, dst)
+	db.pruneBackups(7)
 	db.refreshSizes()
 	manifest["backup_bytes"] = db.BackupBytes()
 	return manifest, nil
 }
 
-// isBackupName: backups are named by unix seconds. Only such directories
-// are ever pruned, so a shared BACKUP_DIR keeps everything else.
-func isBackupName(name string) bool {
-	_, err := strconv.ParseUint(name, 10, 64)
-	return err == nil
+// roomForBackup refuses a backup that would leave less than minFreeDisk
+// free: by default it shares the disk with the logs, and storing those stops
+// when the disk is nearly full.
+func (db *Database) roomForBackup(snapPaths []string) error {
+	_, free, err := db.backupDiskUsage()
+	if err != nil {
+		return nil // unknown: try, a failed backup is removed again
+	}
+	var need int64
+	for _, sp := range snapPaths {
+		need += dirSize(sp)
+	}
+	if free-need < db.minFreeDisk {
+		return fmt.Errorf("not enough disk space: the backup needs %d MiB, %s has %d MiB free and %d MiB must stay free",
+			need>>20+1, db.cfg.BackupDir, free>>20, db.minFreeDisk>>20)
+	}
+	return nil
 }
 
-// pruneBackups removes incomplete backups (no backup.json: interrupted by a
-// crash or a full disk) other than current, then keeps the newest `keep`
-// complete ones (names are unix seconds, so name order is age order).
-func (db *Database) pruneBackups(keep int, current string) {
-	dir := db.cfg.BackupDir
-	des, err := os.ReadDir(dir)
+// isBackupName: backups are named by unix seconds (10 digits until the year
+// 2286). Only such directories are ever pruned, so a shared BACKUP_DIR keeps
+// everything else, including folders named "2024".
+func isBackupName(name string) bool {
+	_, err := strconv.ParseUint(name, 10, 64)
+	return err == nil && len(name) == 10
+}
+
+// listBackups returns the backup folders, oldest first, split into complete
+// ones and those without backup.json (interrupted by a crash).
+func (db *Database) listBackups() (complete, incomplete []string) {
+	des, err := os.ReadDir(db.cfg.BackupDir) // sorted by name = by age
 	if err != nil {
-		return
+		return nil, nil
 	}
-	var complete []string
 	for _, de := range des {
 		if !de.IsDir() || !isBackupName(de.Name()) {
 			continue
 		}
-		p := filepath.Join(dir, de.Name())
-		if p != current {
-			if _, err := os.Stat(filepath.Join(p, "backup.json")); err != nil {
-				log.Printf("backup: removing incomplete backup %s", p)
-				if err := os.RemoveAll(p); err != nil {
-					log.Printf("backup prune %s: %v", p, err)
-				}
-				continue
-			}
+		p := filepath.Join(db.cfg.BackupDir, de.Name())
+		if _, err := os.Stat(filepath.Join(p, "backup.json")); err != nil {
+			incomplete = append(incomplete, p)
+		} else {
+			complete = append(complete, p)
 		}
-		complete = append(complete, de.Name())
 	}
-	sort.Slice(complete, func(i, j int) bool {
-		a, _ := strconv.ParseUint(complete[i], 10, 64)
-		b, _ := strconv.ParseUint(complete[j], 10, 64)
-		return a < b
-	})
-	for len(complete) > keep {
-		if err := os.RemoveAll(filepath.Join(dir, complete[0])); err != nil {
+	return complete, incomplete
+}
+
+// removeIncompleteBackups deletes what interrupted backups left behind.
+func (db *Database) removeIncompleteBackups() {
+	_, incomplete := db.listBackups()
+	for _, p := range incomplete {
+		log.Printf("backup: removing incomplete backup %s", p)
+		if err := os.RemoveAll(p); err != nil {
+			log.Printf("backup prune %s: %v", p, err)
+		}
+	}
+}
+
+// pruneBackups keeps the newest `keep` complete backups.
+func (db *Database) pruneBackups(keep int) {
+	complete, _ := db.listBackups()
+	for ; len(complete) > keep; complete = complete[1:] {
+		if err := os.RemoveAll(complete[0]); err != nil {
 			log.Printf("backup prune %s: %v", complete[0], err)
 			break
 		}
-		complete = complete[1:]
+	}
+}
+
+func isClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
 	}
 }
 
 // copyTree recursively copies regular files from src to dst (merging into
-// dst when it already exists), returning file and byte counts. A missing
-// src is not an error: retention may detach a partition between snapshot
-// creation and copy — that data is expired anyway.
-func copyTree(src, dst string) (int, int64, error) {
+// dst when it already exists), returning file and byte counts. It gives up
+// when stop is closed. A missing file is an error: the copy is not whole.
+func copyTree(stop <-chan struct{}, src, dst string) (int, int64, error) {
 	files := 0
 	var bytes int64
 	err := filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
-			if os.IsNotExist(err) {
-				return nil
-			}
 			return err
+		}
+		if isClosed(stop) {
+			return errStopping
 		}
 		rel, rerr := filepath.Rel(src, path)
 		if rerr != nil {
@@ -214,9 +274,6 @@ func copyTree(src, dst string) (int, int64, error) {
 		}
 		n, err := copyFile(path, target)
 		if err != nil {
-			if os.IsNotExist(err) {
-				return nil
-			}
 			return err
 		}
 		files++
@@ -273,9 +330,9 @@ func syncDir(path string) {
 	}
 }
 
-// quiesceTimeout bounds how long a backup holds new rows back. Rows in
-// memory reach disk within the storage's 1 s flush interval.
-const quiesceTimeout = 5 * time.Second
+// quiesceTimeout bounds how long a backup holds new rows back. Rows that
+// flushRecentRows misses reach disk within the storage's flush interval.
+const quiesceTimeout = 2*flushInterval + 5*time.Second
 
 // quiesceWrites stops new rows from being added to storage and waits until
 // every stored row is in an on-disk part, so a snapshot made before resume
@@ -305,8 +362,25 @@ func (db *Database) quiesceWrites(timeout time.Duration) (resume func(), settled
 		if time.Now().After(deadline) {
 			break
 		}
+		db.flushRecentRows()
 		time.Sleep(25 * time.Millisecond)
 	}
 	var once sync.Once
 	return func() { once.Do(db.writeGate.Unlock) }, settled
+}
+
+// flushRecentRows writes the rows still in memory to disk now instead of at
+// the next flush interval, so new messages are not held back that long. The
+// storage does this when it takes a snapshot; the snapshot itself is thrown
+// away. Rows are stored under the day they were received, so those in memory
+// belong to today, or to yesterday just after midnight (UTC).
+func (db *Database) flushRecentRows() {
+	now := time.Now().UTC()
+	for _, day := range []time.Time{now, now.AddDate(0, 0, -1)} {
+		for _, p := range db.storage.PartitionSnapshotMustCreate(day.Format("20060102")) {
+			if err := db.storage.PartitionSnapshotDelete(p); err != nil {
+				log.Printf("backup: cannot delete snapshot %s: %v", p, err)
+			}
+		}
+	}
 }

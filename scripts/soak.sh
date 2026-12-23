@@ -66,6 +66,9 @@ SOAK_PASS="soak-$$-$RANDOM"
 AUTH=(-u "admin:$SOAK_PASS")
 
 start_server() {
+  # PUID/PGID: run as root, the server would otherwise switch to 99:100 and
+  # could not read the binary's folder and static files
+  PUID=$(id -u) PGID=$(id -g) \
   BIND_ADDRESS=127.0.0.1 \
   UI_PASSWORD="$SOAK_PASS" \
   SYSLOG_UDP_PORT=$SYS_PORT SYSLOG_TCP_PORT=$SYS_PORT \

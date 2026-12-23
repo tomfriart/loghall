@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -50,9 +51,12 @@ func (db *Database) writerLoop(ctx context.Context) {
 // writes it as one batch. On shutdown it drains the queue first.
 func (db *Database) writerWorker(id int, ctx context.Context) {
 	for {
+		if db.storePaused.Load() { // leave messages in the (bounded) queue
+			db.waitForDisk(ctx)
+		}
 		select {
 		case <-ctx.Done():
-			db.drainQueue(id)
+			db.drainQueue(ctx, id)
 			return
 		case m := <-db.queue:
 			batch := make([]logEntry, 0, min(BATCH_SIZE, 1+len(db.queue)))
@@ -74,8 +78,9 @@ func (db *Database) writerWorker(id int, ctx context.Context) {
 	}
 }
 
-// drainQueue writes whatever is still queued when the writers stop.
-func (db *Database) drainQueue(id int) {
+// drainQueue writes whatever is still queued when the writers stop. ctx has
+// ended, so it does not wait for a full disk.
+func (db *Database) drainQueue(ctx context.Context, id int) {
 	deadline := time.Now().Add(10 * time.Second)
 	total := 0
 	for time.Now().Before(deadline) {
@@ -94,7 +99,7 @@ func (db *Database) drainQueue(id int) {
 		if n == 0 {
 			break
 		}
-		db.writeBatch(context.Background(), batch)
+		db.writeBatch(ctx, batch)
 		db.pending.Add(int64(-n))
 		total += n
 	}
@@ -132,10 +137,11 @@ func safeParse(raw, srcIP string) (e logEntry) {
 // (live view, forwarder, alerts). It never retries: a storage call that
 // fails part-way may already have stored rows, and a retry duplicated
 // them. A failed batch is counted (health turns 503) and reported false.
+// While the disk is nearly full it waits for room, until ctx ends.
 //
 // Entries normally carry their receive stamp as ID. Rows written without
 // one (back-fill, tests) keep their own ReceivedAt as time.
-func (db *Database) writeBatch(_ context.Context, entries []logEntry) bool {
+func (db *Database) writeBatch(ctx context.Context, entries []logEntry) bool {
 	if len(entries) == 0 {
 		return true
 	}
@@ -164,10 +170,15 @@ func (db *Database) writeBatch(_ context.Context, entries []logEntry) bool {
 		return true
 	}
 
+	if !db.waitForDisk(ctx) {
+		db.noteWriteError(errors.New("disk almost full, stopped before there was room"), len(entries), false)
+		return false
+	}
 	if err := db.storeRows(lr); err != nil {
 		db.noteWriteError(err, len(entries), true)
 		return false
 	}
+	db.noteStored(entries)
 	db.writeFailing.Store(false)
 	db.fanOut(entries)
 	return true

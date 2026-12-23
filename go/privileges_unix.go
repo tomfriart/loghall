@@ -12,10 +12,13 @@ import (
 
 // ownTree creates root if needed and makes every entry under it owned by
 // uid:gid, changing only those that differ (symlinks themselves, not their
-// targets).
+// targets; only root itself may be a link to the folder).
 func ownTree(root string, uid, gid int) error {
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return err
+	}
+	if target, err := filepath.EvalSymlinks(root); err == nil {
+		root = target
 	}
 	var errs []error
 	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {

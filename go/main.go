@@ -176,7 +176,7 @@ func main() {
 		fmt.Print("  (WARNING: login disabled - UI is open to the network)")
 	}
 	fmt.Println()
-	fmt.Printf("  data    %s  retention=%dd\n", cfg.DataDir, cfg.RetentionDays)
+	fmt.Printf("  data    %s  retention=%dd\n", cfg.DataDir, db.RetentionDays())
 
 	// signal handling
 	sigCh := make(chan os.Signal, 1)

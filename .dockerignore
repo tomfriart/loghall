@@ -1,0 +1,10 @@
+# Send only what the Dockerfiles use to the builder: not .env (password), the
+# log data, or backups.
+*
+!go/
+!cmd/
+!static/
+go/loghall
+go/loghall.exe
+go/**/*.test
+**/.DS_Store

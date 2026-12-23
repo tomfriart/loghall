@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	bolt "go.etcd.io/bbolt"
 )
 
 type alertJSON struct {
@@ -172,5 +174,37 @@ func TestRuleValidation(t *testing.T) {
 	json.Unmarshal(apiCall(t, api, "GET", "/api/rules", "").Body.Bytes(), &rules)
 	if len(rules) != 1 || rules[0].MaxSeverity != 7 || rules[0].CooldownS != 60 {
 		t.Fatalf("rule defaults: %+v (want max_severity 7, cooldown_s 60)", rules)
+	}
+}
+
+// The "open alert" index gets one entry per rule and host; entries whose
+// alert is gone were never removed.
+func TestOpenAlertIndexIsPruned(t *testing.T) {
+	db := rawDB(t, config{})
+	m := db.meta
+	add := func(host string, at float64) {
+		t.Helper()
+		if _, err := m.AlertsAdd([]alertRow2{{RuleID: 1, Host: host, CreatedAt: at, cooldown: 60}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 20; i++ {
+		add("old-"+strconv.Itoa(i), 1000)
+	}
+	add("recent", 9000)
+	if err := m.AlertsPrune(5000); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	m.db.View(func(tx *bolt.Tx) error {
+		return tx.Bucket(bktAlertOpen).ForEach(func(k, v []byte) error { n++; return nil })
+	})
+	if n != 1 {
+		t.Fatalf("%d index entries after pruning, want 1", n)
+	}
+	// the recent alert still groups its repeats
+	add("recent", 9030)
+	if l, _ := m.AlertsList(10); len(l) != 1 || l[0].Count != 2 {
+		t.Fatalf("alerts after a repeat: %+v", l)
 	}
 }

@@ -120,9 +120,11 @@ wget -O /boot/config/plugins/dockerMan/templates-user/my-loghall.xml \
 ```
 
 Then **Docker → Add Container**, pick **loghall** under *Template*, set a
-**Web UI password**, and apply. For the **Data** path prefer a direct pool
-path such as `/mnt/cache/appdata/loghall` (or an exclusive appdata share):
-the storage engine is slow and unstable on Unraid's FUSE layer.
+**Web UI password** and the **Data** path, and apply. The Data path is empty
+on purpose: enter a folder directly on one of your pools, such as
+`/mnt/cache/appdata/loghall` if you have a pool named `cache` (or an
+exclusive appdata share). The storage engine is slow and unstable on
+Unraid's FUSE layer (`/mnt/user/...`).
 
 ### From the published image
 
@@ -213,6 +215,7 @@ print('Sent 500 messages')
 | `UI_USER`        | `admin`          | Basic-auth username                           |
 | `UI_PASSWORD`    | `ChangeMe`       | Basic-auth password for the UI and API — **change it** |
 | `QUEUE_MAX_BYTES`| `128MiB`         | Memory for accepted messages not yet written; beyond it new messages are dropped and counted (`KiB`/`MiB`/`GiB`, `KB`/`MB`/`GB` or bytes) |
+| `MIN_FREE_DISK`  | `512MiB`         | Free space to keep on the data disk: storing pauses below it (at least `64MiB`) |
 | `BACKUP_DIR`     | `DATA_DIR/backups` | Where online backups go                     |
 | `CACHE_MEMORY`   | `512MiB`         | Cap for the storage engine's caches           |
 | `BIND_ADDRESS`   | `0.0.0.0`        | Listen address                               |
@@ -223,7 +226,8 @@ The container listens on unprivileged port 5514 internally and runs as a
 non-root user (by default Unraid's `nobody:users`, 99:100);
 `docker-compose.yml` maps host port 514 to it. To never start as root, run
 with `--user 99:100` (compose: `user: "99:100"`) and a data folder that user
-can write.
+can write. This is also what `cap_drop: ALL` needs, because the container may
+then neither switch user nor change who owns the data folder.
 
 `docker-compose.yml` passes `UI_PASSWORD` through from the environment or
 a `.env` file next to it, falling back to `ChangeMe`:
@@ -251,7 +255,7 @@ State-changing requests from another site are refused with 403.
 
 | Endpoint | Description |
 | -------- | ----------- |
-| `GET /api/health` | Version, build, `uptime_s`, `heap_mb`, `goroutines`, plus `ok`, `problem`, `write_errors`, `last_write_error`, `rows_lost`, `queue`, `queue_bytes`, `queue_max_bytes`, `dropped`, `disk_free`. **503** when not ok (storage writes failing, or disk free below 512 MiB / 1 %). No login needed, so container healthchecks work |
+| `GET /api/health` | Version, build, `uptime_s`, `heap_mb`, `goroutines`, plus `ok`, `problem`, `write_errors`, `last_write_error`, `rows_lost`, `queue`, `queue_bytes`, `queue_max_bytes`, `dropped`, `disk_free`. **503** when not ok (storage writes failing, storing paused, or disk free below `MIN_FREE_DISK` / 1 %). No login needed, so container healthchecks work |
 | `GET /api/logs` | Query logs, newest first. Params: `q`, `severity` (CSV of 0–7), `facility`, `host`, `app`, `since`, `until` (epoch), `before_id` + `before_ts` (pagination: the last row's `id` and `received_at`), `limit` (≤1000) |
 | `GET /api/stream` | Server-Sent Events, filtered by the same `q`/`severity`/`facility`/`host`/`app` params. Every 100 ms: `counts` (all new rows as `[err, warn, info]`), `logs` (array of the newest ≤500 matching rows), `skip` (matching rows left out); plus `alerts` (array of newly opened alerts) |
 | `GET /api/stats` | Totals, severity breakdown, top hosts/apps, 60-min timeline |
@@ -260,7 +264,7 @@ State-changing requests from another site are refused with 403.
 | `GET /api/pulse` | Per-second severity counts for the last 60 s (header chart seed) |
 | `GET /api/apps` | Distinct application names |
 | `GET /api/events` | Service log (newest 100 of 500 kept) |
-| `GET /api/export?format=csv\|json\|txt` | Streamed download, oldest first: same filter params, optional `limit` |
+| `GET /api/export?format=csv\|json\|txt` | Streamed download, oldest first: same filter params, optional `limit`. If it fails half-way the connection is broken off, so an incomplete file shows up as a failed download |
 | `GET/POST /api/settings` | Read / update settings (retention, display, forwarding, allowlist, notifications), storage, backup and disk usage, forwarder and notification counters. Values are validated; one invalid value refuses the whole update |
 | `GET/POST/DELETE /api/retention/hosts` (`DELETE ?host=`) | Per-host retention rules |
 | `GET/POST/DELETE /api/retention/severities` (`DELETE ?severity=`) | Per-severity retention tiers |
@@ -283,7 +287,7 @@ State-changing requests from another site are refused with 403.
   so a legacy data directory can be reused in place.
 - **Online backup**: `POST /api/maintenance/backup` takes a consistent,
   restorable snapshot **while the server keeps running**. Receiving and
-  queries never stop. For a second or two at the start, new messages wait
+  queries never stop. For a few seconds at the start, new messages wait
   in the ingest queue while every stored row is written to disk; then it
   creates hardlinked partition snapshots (the same mechanism VictoriaLogs'
   own backup tooling uses), lets the queued messages through, copies the
@@ -293,7 +297,10 @@ State-changing requests from another site are refused with 403.
   stored before it started. `backup.json` is written
   **last** — only restore directories that contain it. The newest 7
   complete backups are kept; directories left incomplete by an interrupted
-  backup are removed. Backups inside `DATA_DIR` share its disk: set
+  backup are removed. Only folders named by a 10-digit unix time are ever
+  touched, so `BACKUP_DIR` may hold other files too. A backup is refused if
+  it would leave less than `MIN_FREE_DISK` free, and it is given up when the
+  server stops. Backups inside `DATA_DIR` share its disk: set
   `BACKUP_DIR` to a mounted path on another disk to survive a disk loss.
 
   ```bash
@@ -323,8 +330,10 @@ State-changing requests from another site are refused with 403.
   accepted message is written (up to 25 s), flushes the forwarder and
   event log, and closes storage, so `docker stop` loses nothing;
   `docker-compose.yml` sets `stop_grace_period: 45s` accordingly. After a
-  hard kill (`kill -9`, power loss) only the in-flight queue is lost —
-  committed data and delete tasks are crash-safe by construction. Container
+  hard kill (`kill -9`, power loss) the queue and about the last 5 seconds of
+  messages are lost: new rows are collected in memory and written every 5 s,
+  which spares SSDs a lot of small writes. Everything older and delete tasks
+  are crash-safe by construction. Container
   logs are capped (`max-size: 10m`, 3 files) so 24/7 stdout logging never
   fills the disk.
 - **Monitoring**: poll `GET /api/health` (no auth needed). It answers 503
@@ -342,6 +351,11 @@ State-changing requests from another site are refused with 403.
   ```bash
   scripts/soak.sh -d 60 -r 500 -c 2     # 1 hour, 500 msg/s, 2 crash cycles
   ```
+- **Nearly full disk**: the storage engine cannot survive a failed write, so
+  below `MIN_FREE_DISK` (default 512 MiB) storing pauses. New messages wait in
+  the queue, `/api/health` answers 503, and storing goes on by itself once
+  there is room. If the queue fills up meanwhile, further messages are dropped
+  and counted. This cannot help when another program uses up the reserve too.
 - **Overload behavior**: ingest is queued (up to `QUEUE_MAX_BYTES` of
   messages, default 128 MiB) and written in batches by parallel workers; if
   the queue fills, messages are dropped and counted — see the "dropped"
@@ -392,6 +406,7 @@ cmd/healthcheck/   container HEALTHCHECK probe
 scripts/
   soak.sh          soak test: load + health sampling + backups + crash cycles
   loadgen.py       syslog load generator used by soak.sh
+  ui_test.js       browser tests for the web UI (how to run: see its header)
 Dockerfile.go      multi-stage Go build (cross-compiles amd64/arm64)
 .github/workflows/docker.yml   CI: vet + race tests, then publish the image to ghcr.io
 templates/loghall.xml          Unraid template (ca_profile.xml: Community Applications profile)

@@ -45,6 +45,7 @@ func runUDP(ctx context.Context, addr string, db *Database) {
 				return // grace period over: intake closed
 			}
 			log.Printf("udp read: %v", err)
+			time.Sleep(10 * time.Millisecond) // a lasting error must not spin
 			continue
 		}
 		srcIP := ""
@@ -70,6 +71,10 @@ const intakeDrainGrace = 250 * time.Millisecond
 // tcpIdleTimeout closes TCP sessions that send nothing for this long.
 const tcpIdleTimeout = 10 * time.Minute
 
+// maxTCPConns bounds the TCP sessions open at a time: each may hold up to
+// 2*MAX_MSG of unfinished data.
+const maxTCPConns = 2048
+
 // tcpConns tracks open TCP sessions so shutdown can bound their reads.
 // Deadlines are only set under mu, so a session can never extend its idle
 // deadline after shutdown has shortened it.
@@ -77,13 +82,21 @@ type tcpConns struct {
 	mu      sync.Mutex
 	closing bool
 	set     map[net.Conn]struct{}
+	max     int   // most sessions at a time, 0 = no limit
+	refused int64 // sessions refused because of max
 }
 
-// add registers conn; false if shutdown already started.
+// add registers conn; false if shutdown already started or max is reached.
 func (t *tcpConns) add(c net.Conn) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.closing {
+		return false
+	}
+	if t.max > 0 && len(t.set) >= t.max {
+		if t.refused++; t.refused%1000 == 1 {
+			log.Printf("tcp: %d sessions open, refusing more (%d refused so far)", len(t.set), t.refused)
+		}
 		return false
 	}
 	t.set[c] = struct{}{}
@@ -127,10 +140,14 @@ func runTCP(ctx context.Context, addr string, db *Database) {
 	if err != nil {
 		log.Fatalf("listen tcp: %v", err)
 	}
-	defer ln.Close()
 	log.Printf("TCP listening on %s", addr)
+	serveTCP(ctx, ln, db)
+}
 
-	conns := &tcpConns{set: map[net.Conn]struct{}{}}
+func serveTCP(ctx context.Context, ln net.Listener, db *Database) {
+	defer ln.Close()
+
+	conns := &tcpConns{set: map[net.Conn]struct{}{}, max: maxTCPConns}
 	var wg sync.WaitGroup
 	go func() {
 		<-ctx.Done()
@@ -138,15 +155,23 @@ func runTCP(ctx context.Context, addr string, db *Database) {
 		conns.close()
 	}()
 
+	var pause time.Duration
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				break
 			}
-			log.Printf("tcp accept: %v", err)
+			// e.g. out of file descriptors: give it time to clear
+			pause = min(max(2*pause, 10*time.Millisecond), time.Second)
+			log.Printf("tcp accept: %v (retrying in %s)", err, pause)
+			select {
+			case <-ctx.Done():
+			case <-time.After(pause):
+			}
 			continue
 		}
+		pause = 0
 		if !conns.add(conn) {
 			conn.Close()
 			continue
@@ -244,7 +269,8 @@ func extractFrame(buf []byte) ([]byte, int) {
 	if len(buf) == 0 {
 		return nil, 0
 	}
-	// RFC 6587 octet counting: "1234 <msg>"
+	// RFC 6587 octet counting: "1234 <13>1 …". The message always begins with
+	// its <PRI>; other lines that start with a number are just text.
 	if buf[0] >= '0' && buf[0] <= '9' {
 		sp := -1
 		limit := 10
@@ -260,7 +286,10 @@ func extractFrame(buf []byte) ([]byte, int) {
 				break
 			}
 		}
-		if sp > 0 {
+		if sp > 0 && sp+1 == len(buf) {
+			return nil, 0 // the message has not arrived yet
+		}
+		if sp > 0 && buf[sp+1] == '<' {
 			n, err := strconv.Atoi(string(buf[:sp]))
 			if err == nil && n > 0 && n <= MAX_MSG {
 				end := sp + 1 + n

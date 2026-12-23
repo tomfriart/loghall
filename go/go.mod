@@ -1,6 +1,6 @@
 module loghall
 
-go 1.27.1
+go 1.27.5
 
 require (
 	github.com/VictoriaMetrics/VictoriaLogs v1.51.1

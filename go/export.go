@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
@@ -24,12 +25,103 @@ func sevName(s int) string {
 	return "unknown"
 }
 
+// exportFirstWindow is the first time window an export sorts; the next ones
+// grow until they hold exportWindowRows.
+const (
+	exportFirstWindow = time.Hour
+	exportWindowRows  = 50_000
+)
+
+// exportRows calls emit (one call at a time) with the rows matching p, oldest
+// first, at most limit of them (0 = all). The storage engine sorts in memory
+// and refuses results above a fifth of its memory cap, so the time range is
+// walked in consecutive windows that are each sorted on their own: the memory
+// used does not grow with the size of the export. A window that is still too
+// large is split.
+func (db *Database) exportRows(ctx context.Context, p map[string]string, limit int, emit func([]logEntry)) error {
+	lo, hi, ok := db.storedSpan(p)
+	if !ok {
+		return nil
+	}
+	base := buildLQL(p)
+	step := int64(exportFirstWindow)
+	for left := limit; lo < hi; {
+		end := hi
+		if step < hi-lo {
+			end = lo + step
+		}
+		sortBy := " | sort by (_time) asc"
+		if limit > 0 {
+			sortBy += " limit " + strconv.Itoa(left)
+		}
+		q := strings.TrimSpace(base+" _time:>="+lqlTimeNs(lo)+" _time:<"+lqlTimeNs(end)) +
+			sortBy + " | fields " + logColumns
+		n := 0
+		var mu sync.Mutex
+		err := db.runQuery(ctx, q, func(blk *logstorage.DataBlock) {
+			entries := blockEntries(blk)
+			mu.Lock()
+			defer mu.Unlock()
+			if len(entries) > 0 {
+				n += len(entries)
+				emit(entries)
+			}
+		})
+		if err == nil {
+			err = ctx.Err() // a cancelled query just ends early
+		}
+		if err != nil {
+			if n == 0 && end-lo > 1000 && strings.Contains(err.Error(), "requires more than") {
+				step = (end - lo) / 4 // too large to sort; nothing was sent yet
+				continue
+			}
+			return err
+		}
+		if limit > 0 {
+			if left -= n; left <= 0 {
+				return nil
+			}
+		}
+		if lo = end; n < exportWindowRows {
+			step *= 2
+		}
+	}
+	return nil
+}
+
+// storedSpan is the time range [lo, hi) in ns that holds every stored row
+// matching the since/until in p; false if there is none.
+func (db *Database) storedSpan(p map[string]string) (lo, hi int64, ok bool) {
+	for _, name := range db.storage.PartitionList() {
+		day, err := time.Parse("20060102", name)
+		if err != nil {
+			continue
+		}
+		from, to := day.UnixNano(), day.AddDate(0, 0, 1).UnixNano()
+		if !ok {
+			lo, hi, ok = from, to, true
+		}
+		lo, hi = min(lo, from), max(hi, to)
+	}
+	// The filter in the query applies the exact bounds; these only spare it
+	// the empty windows.
+	if v, err := strconv.ParseFloat(p["since"], 64); err == nil {
+		lo = max(lo, int64(v*1e9))
+	}
+	if v, err := strconv.ParseFloat(p["until"], 64); err == nil {
+		hi = min(hi, int64(v*1e9)+int64(2*time.Second))
+	}
+	return lo, hi, ok && lo < hi
+}
+
 // handleExport streams matching entries as a file download in the requested
-// format (csv|json|txt, default csv). The query ends with `| sort by (_time) asc`;
-// that pipe buffers internally and then emits blocks from a single goroutine in
-// global order, so rows are written as they arrive — the full result is never
-// held in this process. Optional `limit` caps the row count. Filters are the
-// standard buildLQL params (q/severity/facility/host/app/since/until).
+// format (csv|json|txt, default csv), oldest first. Rows are written as they
+// arrive, so the full result is never held in this process. Optional `limit`
+// caps the row count. Filters are the standard buildLQL params
+// (q/severity/facility/host/app/since/until).
+//
+// If the export breaks off, the connection is aborted: the download fails
+// visibly instead of leaving a file that looks complete.
 func (s *APIServer) handleExport(w http.ResponseWriter, r *http.Request) {
 	noWriteTimeout(w)
 	ctx := r.Context() // stop scanning as soon as the client disconnects
@@ -39,18 +131,16 @@ func (s *APIServer) handleExport(w http.ResponseWriter, r *http.Request) {
 		format = "csv"
 	}
 
-	sortClause := " | sort by (_time) asc"
+	limit := 0
 	if lim, err := strconv.Atoi(p["limit"]); err == nil && lim > 0 {
-		sortClause += " limit " + strconv.Itoa(lim)
+		limit = lim
 	}
-	qStr := strings.TrimSpace(lqlStar(buildLQL(p)) + sortClause + " | fields " + logColumns)
 
 	var (
-		mu      sync.Mutex
 		started bool
 		buf     *bufio.Writer
 		cw      *csv.Writer
-		jsonN   int
+		rows    int
 	)
 
 	// Headers are deferred until the query proves it can run, so failures
@@ -82,18 +172,13 @@ func (s *APIServer) handleExport(w http.ResponseWriter, r *http.Request) {
 		buf.Flush()
 	}
 
-	qErr := s.db.runQuery(ctx, qStr, func(blk *logstorage.DataBlock) {
-		entries := blockEntries(blk)
-		if len(entries) == 0 {
-			return
-		}
-		mu.Lock()
-		defer mu.Unlock()
+	err := s.db.exportRows(ctx, p, limit, func(entries []logEntry) {
 		if !started {
 			begin()
 		}
 		for i := range entries {
 			e := &entries[i]
+			rows++
 			switch format {
 			case "csv":
 				tsStr := ""
@@ -105,12 +190,11 @@ func (s *APIServer) handleExport(w http.ResponseWriter, r *http.Request) {
 					e.Host, e.App, e.Procid, strconv.Itoa(e.Facility),
 					strconv.Itoa(e.Severity), e.Proto, e.SrcIP, e.Message})
 			case "json":
-				if jsonN > 0 {
+				if rows > 1 {
 					buf.WriteString(",\n")
 				}
 				data, _ := json.Marshal(e)
 				buf.Write(data)
-				jsonN++
 			default:
 				ts := ""
 				if e.Ts != nil {
@@ -124,21 +208,18 @@ func (s *APIServer) handleExport(w http.ResponseWriter, r *http.Request) {
 		buf.Flush() // per block: keep the response memory flat
 	})
 
-	mu.Lock()
-	defer mu.Unlock()
-	if qErr == nil || started {
+	if err != nil {
 		if !started {
-			begin() // zero matches: well-formed empty payload
+			s.errResp(w, err.Error(), 500)
+			return
 		}
-		finish()
+		log.Printf("export broken off after %d rows: %v", rows, err)
+		panic(http.ErrAbortHandler)
 	}
-	if qErr != nil {
-		if started {
-			log.Printf("export: %v", qErr) // headers sent; stream truncated
-		} else {
-			s.errResp(w, qErr.Error(), 500)
-		}
+	if !started {
+		begin() // zero matches: well-formed empty payload
 	}
+	finish()
 }
 
 // exportFilename builds download names like

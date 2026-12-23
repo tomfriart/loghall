@@ -26,7 +26,7 @@ async function apiFetch(url, opts) {
     }
     return r;
   } catch (e) {
-    console.error("api", url, e);
+    if (e.name !== "AbortError") console.error("api", url, e);
     return null;
   }
 }
@@ -291,7 +291,7 @@ function openAlertDrawer(a) {
       ${a.app ? `<span class="k">App</span><span class="v">${esc(a.app)}</span>` : ""}
       <span class="k">Time</span><span class="v">${fmtT(a.created_at)}</span>
       ${(a.count || 1) > 1 ? `<span class="k">Repeats</span><span class="v">${a.count.toLocaleString()} times, last ${fmtT(a.last_at)}</span>` : ""}
-      <span class="k">Alert ID</span><span class="v">${a.id}</span>
+      <span class="k">Alert ID</span><span class="v">${esc(a.id)}</span>
     </div>
     <div class="btn-row" style="margin-bottom:12px">
       <button class="btn" id="btn-alert-context">Show context (±30 s, same host)</button>
@@ -601,7 +601,7 @@ async function loadAlerts() {
     for (const a of list) {
       const s = SEV[a.severity] || SEV[6];
       const n = a.count || 1;
-      html += `<div class="alert-item" style="border-left-color:var(${s.c})" data-alert='${JSON.stringify({id:a.id,rule_name:a.rule_name,message:a.message,host:a.host,app:a.app,severity:a.severity,created_at:a.created_at,count:n,last_at:a.last_at,log_id:a.log_id}).replace(/'/g,"&#39;")}'>
+      html += `<div class="alert-item" style="border-left-color:var(${s.c})" data-alert="${esc(JSON.stringify({id:a.id,rule_name:a.rule_name,message:a.message,host:a.host,app:a.app,severity:a.severity,created_at:a.created_at,count:n,last_at:a.last_at,log_id:a.log_id}))}">
         <div class="alert-item-head"><b>${esc(a.rule_name)}</b>${n > 1 ? ` <span class="alert-host-count" title="repeats grouped into this alert">×${n.toLocaleString()}</span>` : ""} — ${esc(a.message)}</div>
         <div class="alert-item-foot">
           <span class="meta">${SEV[a.severity]?.n ?? a.severity}${a.app ? " · " + esc(a.app) : ""} · ${fmtT(a.created_at)}${n > 1 && a.last_at ? " → " + fmtT(a.last_at) : ""}</span>
@@ -784,6 +784,7 @@ async function loadSettings() {
 const H_PAGE = 600;
 let updateHandlePositions = () => {};
 
+// histWindow is the range of the density chart: the selected range.
 function histWindow() {
   const h = state.hist, now = Date.now() / 1000;
   if (h.range === "custom") {
@@ -795,26 +796,23 @@ function histWindow() {
   return { since: now - (+h.range || 3600), until: now };
 }
 
+// histShown is the range of the rows in the list, in whole seconds: the
+// selected range, or up to the moment jumped to. A preset range moves along
+// with the jump, a custom range keeps its start.
+function histShown() {
+  const h = state.hist, w = histWindow();
+  if (h.jumpUntil != null) {
+    w.until = Math.min(h.jumpUntil, w.until);
+    if (h.range !== "custom") w.since = w.until - (+h.range || 3600);
+  }
+  return { since: Math.round(w.since), until: Math.round(w.until) };
+}
+
 function histParams(extra) {
   const p = filterParams();
-  const h = state.hist;
-  const rangeSecs = +h.range || 3600;
-  const now = Date.now() / 1000;
-  let since, until;
-  if (h.range === "custom") {
-    since = $("h-since").value ? new Date($("h-since").value).getTime() / 1000 : now - 3600;
-    until = $("h-until").value ? new Date($("h-until").value).getTime() / 1000 : now;
-    if (until < since) [since, until] = [until, since];
-  } else if (h.jumpUntil != null) {
-    // anchor the window around jumpUntil
-    until = Math.min(h.jumpUntil, now);
-    since = until - rangeSecs;
-  } else {
-    since = now - rangeSecs;
-    until = now;
-  }
-  p.set("since", since.toFixed(0));
-  p.set("until", until.toFixed(0));
+  const w = state.hist.shown || histShown();
+  p.set("since", w.since);
+  p.set("until", w.until);
   for (const [k, v] of Object.entries(extra || {})) p.set(k, v);
   return p;
 }
@@ -827,11 +825,20 @@ function updateMoreBtn() {
   else { btn.hidden = true; btn.textContent = "Load more logs"; btn.disabled = false; }
 }
 
+// loadHist loads the next page of rows (after a reset: the first). The
+// latest call wins: it cancels one still under way, whose rows belong to
+// other filters or another time.
+let histLoad = null;
 async function loadHist(reset) {
   const h = state.hist;
-  if (h.loading) return;
+  histLoad?.abort();
+  const load = histLoad = new AbortController();
   h.loading = true;
+  // The range is fixed when the first page loads, so later pages and
+  // "Delete…" are about what is on screen.
+  if (reset || !h.oldestId) h.shown = histShown();
   updateMoreBtn();
+  hideSkeleton();
   if (!reset) showSkeleton();
   try {
     if (reset) {
@@ -848,8 +855,12 @@ async function loadHist(reset) {
       p.set("before_id", h.oldestId);
       if (h.oldestTs != null) p.set("before_ts", h.oldestTs);
     }
-    const r0 = await apiFetch("/api/logs?" + p);
-    const { logs } = r0 ? await r0.json() : { logs: [] };
+    const r0 = await apiFetch("/api/logs?" + p, { signal: load.signal });
+    const { logs } = r0 ? await r0.json().catch(e => {
+      if (load === histLoad) throw e;   // else: cancelled half-way
+      return { logs: [] };
+    }) : { logs: [] };
+    if (load !== histLoad) return;
     hideSkeleton();
     let html = "";
     for (const e of logs) {          // newest first, appended downward
@@ -870,9 +881,11 @@ async function loadHist(reset) {
         : "No entries in this range.";
     updateHistCount();
   } finally {
-    h.loading = false;
-    updateMoreBtn();
-    hideSkeleton();
+    if (load === histLoad) {
+      h.loading = false;
+      updateMoreBtn();
+      hideSkeleton();
+    }
   }
 }
 
@@ -885,14 +898,18 @@ function updateHistCount() {
 }
 
 let densityData = null;
+let densityLoad = 0;
 async function loadDensity() {
+  const load = ++densityLoad;
   const p = filterParams();
   const w = histWindow();
   p.set("since", w.since.toFixed(0));
   p.set("until", w.until.toFixed(0));
   p.set("buckets", 120);
   const d0 = await apiFetch("/api/histogram?" + p);
-  densityData = d0 ? await d0.json() : { buckets: [], total: 0 };
+  const data = d0 ? await d0.json() : { buckets: [], total: 0 };
+  if (load !== densityLoad) return; // a newer request is under way
+  densityData = data;
   state.hist.total = densityData.total;
   updateHistCount();
   drawDensity();
@@ -1295,11 +1312,10 @@ function updateVisibleOverlay() {
 
 /* ---- skeleton loading rows (item 10) ---- */
 function showSkeleton() {
-  const body = $("h-body");
   let html = "";
   for (let i = 0; i < 8; i++)
     html += `<tr class="h-skeleton"><td class="sk-rail"></td><td><div class="sk-bar sk-time"></div></td><td><div class="sk-bar sk-sev"></div></td><td><div class="sk-bar sk-host"></div></td><td><div class="sk-bar sk-app"></div></td><td><div class="sk-bar sk-msg"></div></td></tr>`;
-  body.innerHTML = html;
+  $("h-body").insertAdjacentHTML("beforeend", html); // below the rows already shown
 }
 function hideSkeleton() {
   document.querySelectorAll(".h-skeleton").forEach(r => r.remove());
@@ -1647,7 +1663,7 @@ function updateRangeDeleteBtn() {
 $("h-del-range").addEventListener("click", async () => {
   const host = state.filters.host;
   if (!host) return;
-  const w = histWindow();
+  const w = state.hist.shown || histShown();
   if (!confirm(`Delete logs of "${host}" between\n${fmtT(w.since)} and ${fmtT(w.until)}?\nThis cannot be undone.`)) return;
   const r0 = await apiFetch("/api/logs/delete", { method: "POST",
     headers: { "Content-Type": "application/json" },

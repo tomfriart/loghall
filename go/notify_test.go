@@ -171,3 +171,30 @@ func TestNotifySettingsValidated(t *testing.T) {
 		t.Fatalf("clearing notify_url: %d %s", w.Code, w.Body.String())
 	}
 }
+
+// Web hook addresses carry secrets (?token=…, or in the path for Discord
+// and Slack); errors reach the log and the Settings page.
+func TestNotifyErrorsDoNotRevealTheAddress(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) }))
+	refused := httptest.NewServer(nil)
+	refused.Close()
+	defer srv.Close()
+	for _, base := range []string{srv.URL, refused.URL} {
+		n := NewNotifier(func() (string, string) {
+			return strings.Replace(base, "http://", "http://me:PASSWORD@", 1) + "/hooks/PATHSECRET?token=TOKENSECRET", "gotify"
+		})
+		err := n.Send(t.Context(), []alertRow2{{RuleName: "r", Host: "h"}})
+		if err == nil {
+			t.Fatal("send succeeded")
+		}
+		last, _ := n.Stats()["last_error"].(string)
+		for _, secret := range []string{"PASSWORD", "PATHSECRET", "TOKENSECRET"} {
+			if strings.Contains(err.Error(), secret) || strings.Contains(last, secret) {
+				t.Errorf("error reveals %s: %v", secret, err)
+			}
+		}
+		if host := strings.TrimPrefix(base, "http://"); !strings.Contains(err.Error(), host) {
+			t.Errorf("error does not name the server %s: %v", host, err)
+		}
+	}
+}

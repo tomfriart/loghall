@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -92,13 +93,17 @@ func (n *Notifier) Send(ctx context.Context, alerts []alertRow2) error {
 	if u == "" {
 		return fmt.Errorf("no notification URL set")
 	}
+	var resp *http.Response
 	req, err := buildNotification(ctx, u, format, alerts)
-	if err != nil {
-		n.fail(err)
-		return err
+	if err == nil {
+		resp, err = n.client.Do(req)
 	}
-	resp, err := n.client.Do(req)
 	if err != nil {
+		// *url.Error repeats the whole address, secrets included
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
 		err = fmt.Errorf("notify %s: %w", redactURL(u), err)
 		n.fail(err)
 		return err
@@ -217,15 +222,12 @@ func validNotifyURL(s string) error {
 	return nil
 }
 
-// redactURL hides credentials (user info, query) in error messages.
+// redactURL keeps only the server's address for error messages: secrets can
+// be in the user info, the query (Gotify) or the path (ntfy, Discord, Slack).
 func redactURL(s string) string {
 	u, err := url.Parse(s)
-	if err != nil {
+	if err != nil || u.Host == "" {
 		return "(invalid URL)"
 	}
-	u.User = nil
-	if u.RawQuery != "" {
-		u.RawQuery = "…"
-	}
-	return u.String()
+	return u.Scheme + "://" + u.Host + "/…"
 }

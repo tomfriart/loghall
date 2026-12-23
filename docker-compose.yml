@@ -34,10 +34,13 @@ services:
       # Memory for accepted messages not yet written; beyond it new messages
       # are dropped and counted (see /api/health). Default 128MiB.
       QUEUE_MAX_BYTES: "128MiB"
+      # Storing pauses while the data disk has less free space than this
+      # (default 512MiB); new messages wait in the queue meanwhile.
+      MIN_FREE_DISK: "512MiB"
       # Backups (Settings > Backup) go to /data/backups by default. To keep
       # them on another disk, mount it and point BACKUP_DIR at it, e.g.
       #   BACKUP_DIR: /backups   plus a volume  - /mnt/disk1/loghall-backups:/backups
-      # (only directories named by unix time are ever pruned there).
+      # (only directories named by a 10-digit unix time are ever removed there).
     volumes:
       - ./static:/static:ro
       # Data directory: default is ./data next to this file. Elsewhere, set

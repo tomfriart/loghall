@@ -472,14 +472,14 @@ func TestExtractFrameEmpty(t *testing.T) {
 }
 
 func TestExtractFrameOctetCounting(t *testing.T) {
-	frame, consumed := extractFrame([]byte("5 hello"))
-	if string(frame) != "hello" || consumed != 7 {
+	frame, consumed := extractFrame([]byte("9 <13>hello"))
+	if string(frame) != "<13>hello" || consumed != 11 {
 		t.Fatalf("octet: got frame=%q consumed=%d", frame, consumed)
 	}
 }
 
 func TestExtractFrameOctetCountingLarge(t *testing.T) {
-	msg := strings.Repeat("x", 1000)
+	msg := "<13>" + strings.Repeat("x", 996)
 	input := []byte("1000 " + msg)
 	frame, consumed := extractFrame(input)
 	if string(frame) != msg || consumed != len(input) {
@@ -488,14 +488,14 @@ func TestExtractFrameOctetCountingLarge(t *testing.T) {
 }
 
 func TestExtractFrameOctetCountingPartial(t *testing.T) {
-	frame, consumed := extractFrame([]byte("5 hel"))
+	frame, consumed := extractFrame([]byte("9 <13>hel"))
 	if frame != nil || consumed != 0 {
 		t.Fatalf("partial: got frame=%v consumed=%d", frame, consumed)
 	}
 }
 
 func TestExtractFrameOctetCountingMax(t *testing.T) {
-	msg := strings.Repeat("y", MAX_MSG)
+	msg := "<13>" + strings.Repeat("y", MAX_MSG-4)
 	input := []byte(strconv.Itoa(MAX_MSG) + " " + msg)
 	frame, consumed := extractFrame(input)
 	if len(frame) != MAX_MSG || consumed != len(input) {
@@ -504,7 +504,7 @@ func TestExtractFrameOctetCountingMax(t *testing.T) {
 }
 
 func TestExtractFrameOctetCountingOversized(t *testing.T) {
-	input := []byte(fmt.Sprintf("%d oversized", MAX_MSG+1))
+	input := []byte(fmt.Sprintf("%d <13>oversized", MAX_MSG+1))
 	frame, _ := extractFrame(input)
 	if frame != nil {
 		t.Fatal("oversized should return nil")
@@ -512,8 +512,8 @@ func TestExtractFrameOctetCountingOversized(t *testing.T) {
 }
 
 func TestExtractFrameOctetCountingTrailing(t *testing.T) {
-	frame, consumed := extractFrame([]byte("5 hello extra"))
-	if string(frame) != "hello" || consumed != 7 {
+	frame, consumed := extractFrame([]byte("9 <13>hello extra"))
+	if string(frame) != "<13>hello" || consumed != 11 {
 		t.Fatalf("trailing: got frame=%q consumed=%d", frame, consumed)
 	}
 }
@@ -935,7 +935,7 @@ func TestLastResortTagNoPid(t *testing.T) {
 	if e.App != "nginx" {
 		t.Fatalf("app: got %q, want nginx", e.App)
 	}
-	if e.Message != "404 not found" {
+	if e.Message != "xyzzy nginx: 404 not found" { // text before the tag is kept
 		t.Fatalf("message: got %q", e.Message)
 	}
 }
@@ -2120,7 +2120,7 @@ func TestBackupRestoreRoundtrip(t *testing.T) {
 	// restore: the backup dir is data-dir shaped — copy it to a fresh
 	// location and open it as a second, independent database
 	restore := t.TempDir()
-	if _, _, err := copyTree(path, restore); err != nil {
+	if _, _, err := copyTree(nil, path, restore); err != nil {
 		t.Fatalf("restore copy: %v", err)
 	}
 	db2, err := NewDatabase(config{DataDir: restore, RetentionDays: 90}, NewBroadcaster())
@@ -2198,7 +2198,7 @@ func TestLegacyPostgresDirStartup(t *testing.T) {
 		t.Skip("legacy dir has no PostgreSQL files")
 	}
 	dst := t.TempDir()
-	if _, _, err := copyTree(legacy, dst); err != nil {
+	if _, _, err := copyTree(nil, legacy, dst); err != nil {
 		t.Fatalf("copy legacy dir: %v", err)
 	}
 	db, err := NewDatabase(config{DataDir: dst, RetentionDays: 90}, NewBroadcaster())
