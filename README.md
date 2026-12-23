@@ -109,14 +109,30 @@ image.
 
 ## Quick start
 
+### On Unraid
+
+Until loghall is listed in Community Applications, add its template by
+hand. In the Unraid terminal:
+
+```bash
+wget -O /boot/config/plugins/dockerMan/templates-user/my-loghall.xml \
+  https://raw.githubusercontent.com/tomfriart/loghall/main/templates/loghall.xml
+```
+
+Then **Docker → Add Container**, pick **loghall** under *Template*, set a
+**Web UI password**, and apply. For the **Data** path prefer a direct pool
+path such as `/mnt/cache/appdata/loghall` (or an exclusive appdata share):
+the storage engine is slow and unstable on Unraid's FUSE layer.
+
 ### From the published image
 
 Images for `linux/amd64` and `linux/arm64` are published to
 `ghcr.io/tomfriart/loghall` (`latest` follows `main`; version tags such as
-`1.2.3` follow releases).
+`1.2.3` follow releases). The container starts as root only to give the
+data folder to `PUID:PGID` (default `99:100`), then drops to that user, so
+a new data folder needs no preparation.
 
 ```bash
-mkdir -p loghall-data && sudo chown 99:100 loghall-data   # runs as uid 99, gid 100
 docker run -d --name loghall --restart unless-stopped \
   -p 514:5514/udp -p 514:5514/tcp -p 8081:8080 \
   -e UI_PASSWORD=some-long-secret \
@@ -201,9 +217,13 @@ print('Sent 500 messages')
 | `CACHE_MEMORY`   | `512MiB`         | Cap for the storage engine's caches           |
 | `BIND_ADDRESS`   | `0.0.0.0`        | Listen address                               |
 | `STATIC_DIR`     | `static`         | Directory for web UI static files            |
+| `PUID` / `PGID`  | `99` / `100`     | User and group the server runs as when started as root; the data and backup folders are given to them first. `PUID=0` keeps root |
 
 The container listens on unprivileged port 5514 internally and runs as a
-non-root user; `docker-compose.yml` maps host port 514 to it.
+non-root user (by default Unraid's `nobody:users`, 99:100);
+`docker-compose.yml` maps host port 514 to it. To never start as root, run
+with `--user 99:100` (compose: `user: "99:100"`) and a data folder that user
+can write.
 
 `docker-compose.yml` passes `UI_PASSWORD` through from the environment or
 a `.env` file next to it, falling back to `ChangeMe`:
@@ -262,13 +282,15 @@ State-changing requests from another site are refused with 403.
   events). PostgreSQL-era files from older installs are ignored on startup,
   so a legacy data directory can be reused in place.
 - **Online backup**: `POST /api/maintenance/backup` takes a consistent,
-  restorable snapshot **while the server keeps running** — ingest, queries
-  and forwarding are never paused. It force-flushes storage, creates
-  hardlinked partition snapshots (the same mechanism VictoriaLogs' own
-  backup tooling uses), copies them to `BACKUP_DIR/<unix-ts>/` (default
-  `DATA_DIR/backups`) with every file synced to disk, writes `meta.db` via
-  a consistent bbolt transaction, and deletes the snapshots. The backup
-  holds everything written before it started. `backup.json` is written
+  restorable snapshot **while the server keeps running**. Receiving and
+  queries never stop. For a second or two at the start, new messages wait
+  in the ingest queue while every stored row is written to disk; then it
+  creates hardlinked partition snapshots (the same mechanism VictoriaLogs'
+  own backup tooling uses), lets the queued messages through, copies the
+  snapshots to `BACKUP_DIR/<unix-ts>/` (default `DATA_DIR/backups`) with
+  every file synced to disk, writes `meta.db` via a consistent bbolt
+  transaction, and deletes the snapshots. The backup holds every message
+  stored before it started. `backup.json` is written
   **last** — only restore directories that contain it. The newest 7
   complete backups are kept; directories left incomplete by an interrupted
   backup are removed. Backups inside `DATA_DIR` share its disk: set
@@ -352,6 +374,7 @@ State-changing requests from another site are refused with 403.
 go/
   main.go          start-up and graceful shutdown
   config.go        environment variables
+  privileges*.go   start as root: own the data folder, drop to PUID:PGID
   listeners.go     UDP/TCP syslog receivers
   parser.go        RFC 5424 / RFC 3164 parsing
   database.go      ingest queue, allowlist, health
@@ -371,6 +394,7 @@ scripts/
   loadgen.py       syslog load generator used by soak.sh
 Dockerfile.go      multi-stage Go build (cross-compiles amd64/arm64)
 .github/workflows/docker.yml   CI: vet + race tests, then publish the image to ghcr.io
+templates/loghall.xml          Unraid template (ca_profile.xml: Community Applications profile)
 Dockerfile.drain   optional log drain utility
 static/            web UI (no build step, no frameworks)
 ```

@@ -1,0 +1,33 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>loghall</Name>
+  <Repository>ghcr.io/tomfriart/loghall:latest</Repository>
+  <Registry>https://github.com/tomfriart/loghall/pkgs/container/loghall</Registry>
+  <Network>bridge</Network>
+  <Shell>bash</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/tomfriart/loghall/issues</Support>
+  <Project>https://github.com/tomfriart/loghall</Project>
+  <Overview>loghall is a self-contained syslog server with a web UI. Point routers, firewalls, switches, NAS boxes and servers at port 514 (UDP or TCP), then search, live-tail and export their logs in the browser. Alert rules can notify you through ntfy, Gotify or any JSON web hook, and messages can be relayed to another syslog server. Logs are kept in an embedded storage engine, so no separate database container is needed. Log in with the user and password set below (user admin by default).</Overview>
+  <Category>Network:Management Tools:Utilities Security:</Category>
+  <WebUI>http://[IP]:[PORT:8080]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/tomfriart/loghall/main/templates/loghall.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/tomfriart/loghall/main/icon.png</Icon>
+  <ReadMe>https://raw.githubusercontent.com/tomfriart/loghall/main/README.md</ReadMe>
+  <ExtraSearchTerms>syslog logs log server rsyslog logging remote syslog viewer</ExtraSearchTerms>
+  <License>MIT</License>
+  <Changes>Initial release: syslog over UDP and TCP, live tail, search, history, alert rules with ntfy, Gotify and JSON notifications, forwarding, retention rules, online backups.</Changes>
+  <Date>2026-12-09</Date>
+  <ExtraParams>--stop-timeout=45</ExtraParams>
+  <Config Name="Web UI port" Target="8080" Default="8081" Mode="tcp" Description="Port for the web UI and API." Type="Port" Display="always" Required="true" Mask="false">8081</Config>
+  <Config Name="Syslog UDP port" Target="5514" Default="514" Mode="udp" Description="Devices send syslog here (UDP). 514 is the standard port." Type="Port" Display="always" Required="true" Mask="false">514</Config>
+  <Config Name="Syslog TCP port" Target="5514" Default="514" Mode="tcp" Description="Devices send syslog here (TCP). 514 is the standard port." Type="Port" Display="always" Required="true" Mask="false">514</Config>
+  <Config Name="Data" Target="/data" Default="/mnt/user/appdata/loghall" Mode="rw" Description="Logs, settings and backups. Best on a pool path such as /mnt/cache/appdata/loghall (or an exclusive appdata share): the storage engine is slow on Unraid's FUSE layer. The folder is given to PUID:PGID at start." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/loghall</Config>
+  <Config Name="Web UI password" Target="UI_PASSWORD" Default="" Mode="" Description="Password for the web UI and API. Required: without it the default ChangeMe would be used." Type="Variable" Display="always" Required="true" Mask="true"></Config>
+  <Config Name="Web UI user" Target="UI_USER" Default="admin" Mode="" Description="User name for the web UI and API." Type="Variable" Display="advanced" Required="false" Mask="false">admin</Config>
+  <Config Name="Retention (days)" Target="RETENTION_DAYS" Default="30" Mode="" Description="How long logs are kept at first; change it later under Settings, where per-host and per-severity rules can also be set." Type="Variable" Display="always" Required="false" Mask="false">30</Config>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="User the server runs as and that owns the data folder (99 = nobody)." Type="Variable" Display="advanced" Required="false" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Group the server runs as (100 = users)." Type="Variable" Display="advanced" Required="false" Mask="false">100</Config>
+  <Config Name="Cache memory" Target="CACHE_MEMORY" Default="512MiB" Mode="" Description="Memory cap for the storage engine's caches." Type="Variable" Display="advanced" Required="false" Mask="false">512MiB</Config>
+  <Config Name="Queue memory" Target="QUEUE_MAX_BYTES" Default="128MiB" Mode="" Description="Memory for received messages not yet written; beyond it new messages are dropped and counted." Type="Variable" Display="advanced" Required="false" Mask="false">128MiB</Config>
+</Container>

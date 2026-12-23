@@ -1,0 +1,9 @@
+<CommunityApplications>
+  <Profile>
+**loghall** is a self-contained syslog server with a web UI: one small container that receives syslog over UDP and TCP, stores it in an embedded storage engine, and lets you search, live-tail, export and alert on it.
+
+This repository holds the loghall source and its Unraid template. Report problems and ask questions in the GitHub issues: https://github.com/tomfriart/loghall/issues
+  </Profile>
+  <Icon>https://raw.githubusercontent.com/tomfriart/loghall/main/icon.png</Icon>
+  <WebPage>https://github.com/tomfriart/loghall</WebPage>
+</CommunityApplications>

@@ -10,7 +10,10 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"sync"
 	"time"
+
+	"github.com/VictoriaMetrics/VictoriaLogs/lib/logstorage"
 )
 
 // errBackupBusy is returned when a backup is already running.
@@ -19,9 +22,10 @@ var errBackupBusy = errors.New("backup already in progress")
 // backup creates a consistent, restorable copy of the data under
 // <BackupDir>/<unix-ts>/ (BackupDir defaults to <DataDir>/backups):
 //
-//  1. DebugFlush + hardlinked partition snapshots: every row the storage
-//     has accepted is in the backup. Ingest keeps running; messages still
-//     in the ingest queue land after the snapshot point.
+//  1. quiesceWrites + hardlinked partition snapshots: every row the
+//     storage has accepted is in the backup. Intake keeps running; rows
+//     arriving meanwhile wait in the ingest queue and land after the
+//     snapshot point.
 //  2. copy the snapshot trees + a consistent meta.db (bbolt Tx.WriteTo),
 //     fsyncing every file
 //  3. delete the snapshots, write backup.json LAST (completeness marker),
@@ -37,12 +41,15 @@ func (db *Database) backup() (map[string]interface{}, error) {
 	}
 	defer db.backupRunning.Store(false)
 
-	db.storage.DebugFlush()
-
 	// Snapshot creation can panic (Must* helpers); recover so one failed
 	// backup can never take the server down, and always clean up snapshots.
 	var snapPaths []string
 	err := func() (err error) {
+		resume, settled := db.quiesceWrites(quiesceTimeout)
+		defer resume()
+		if !settled {
+			log.Printf("backup: storage did not settle within %s; the newest rows may be missing", quiesceTimeout)
+		}
 		defer func() {
 			if r := recover(); r != nil {
 				err = fmt.Errorf("partition snapshot: %v", r)
@@ -264,4 +271,42 @@ func syncDir(path string) {
 		_ = d.Sync()
 		d.Close()
 	}
+}
+
+// quiesceTimeout bounds how long a backup holds new rows back. Rows in
+// memory reach disk within the storage's 1 s flush interval.
+const quiesceTimeout = 5 * time.Second
+
+// quiesceWrites stops new rows from being added to storage and waits until
+// every stored row is in an on-disk part, so a snapshot made before resume
+// is called holds all of them. A snapshot copies only on-disk parts and
+// skips in-memory parts that a background merge is working on, so without
+// this a backup could miss rows that were already stored. Messages keep
+// queueing meanwhile. settled is false if the wait timed out; resume must
+// be called either way.
+func (db *Database) quiesceWrites(timeout time.Duration) (resume func(), settled bool) {
+	db.writeGate.Lock()
+	held := true
+	defer func() { // a panic below must not leave the writers blocked
+		if held && recover() != nil {
+			db.writeGate.Unlock()
+			resume, settled = func() {}, false
+		}
+	}()
+	deadline := time.Now().Add(timeout)
+	for {
+		db.storage.DebugFlush()
+		var ss logstorage.StorageStats
+		db.storage.UpdateStats(&ss)
+		if ss.PendingRows == 0 && ss.InmemoryParts == 0 {
+			settled = true
+			break
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	var once sync.Once
+	return func() { once.Do(db.writeGate.Unlock) }, settled
 }

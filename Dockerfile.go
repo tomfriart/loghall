@@ -32,8 +32,10 @@ LABEL org.opencontainers.image.title="loghall" \
       org.opencontainers.image.icon="https://i.imgur.com/zmU6hdy.png" \
       net.unraid.docker.icon="https://i.imgur.com/zmU6hdy.png"
 EXPOSE 5514/udp 5514/tcp 8080
-# Run unprivileged as Unraid's nobody:users (99:100). Ports inside the
-# container are >1024, so no capabilities are needed; the data volume must be
-# writable by this uid/gid (chown -R 99:100 <data dir>).
-USER 99:100
+# Starts as root only to give the data folder to PUID:PGID (default 99:100,
+# Unraid's nobody:users), then drops to that user before opening anything,
+# so a new, root-created data folder works. Ports inside the container are
+# >1024, so no capabilities are needed. To never start as root, run with
+# --user 99:100 and a data folder that user can write.
+ENV PUID=99 PGID=100
 ENTRYPOINT ["/loghall"]

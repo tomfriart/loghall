@@ -206,6 +206,8 @@ func (db *Database) storeRows(lr *logstorage.LogRows) (err error) {
 			err = fmt.Errorf("storage: %v", r)
 		}
 	}()
+	db.writeGate.RLock()
+	defer db.writeGate.RUnlock()
 	db.addRows(lr)
 	return nil
 }

@@ -82,6 +82,11 @@ func main() {
 	flag.Parse()
 
 	cfg := loadConfig()
+	// Started as root: hand the data folder to PUID:PGID and drop root
+	// before anything is opened.
+	if err := switchUser(cfg); err != nil {
+		log.Fatalf("user: %v", err)
+	}
 
 	broadcaster := NewBroadcaster()
 	db, err := NewDatabase(cfg, broadcaster)

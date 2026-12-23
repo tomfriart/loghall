@@ -94,6 +94,10 @@ type Database struct {
 	addRows   func(*logstorage.LogRows)
 	diskUsage func() (total, free int64, err error)
 
+	// writeGate: writers hold it shared while adding rows; a backup holds
+	// it exclusively while it snapshots (see quiesceWrites).
+	writeGate sync.RWMutex
+
 	// shutdown coordination: stopCh signals background loops, the wait groups
 	// make Close wait for every goroutine that may still touch storage/meta.
 	stopCh   chan struct{}
