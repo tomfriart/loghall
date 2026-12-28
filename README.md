@@ -82,8 +82,9 @@ image.
   **live regex highlighting**, and a **dark/light theme** stored server-side
 - **Login**: HTTP Basic auth for the UI and API, **on by default** (user
   `admin`, password `ChangeMe` — set your own `UI_PASSWORD`; the server
-  warns at start-up while the default is in use). State-changing requests
-  from other sites are refused (cross-origin protection)
+  warns at start-up while the default is in use), or off with `UI_LOGIN=off`.
+  State-changing requests from other sites are refused (cross-origin
+  protection)
 - **Date & time display settings** (time zone, 12/24 h clock, date order)
   saved server-side so every browser sees the same format
 - Log detail drawer with parsed fields, structured data and the raw message
@@ -214,6 +215,7 @@ print('Sent 500 messages')
 | `DATA_PATH`      | `./data`         | Host directory bound to container `/data` (compose only) |
 | `UI_USER`        | `admin`          | Basic-auth username                           |
 | `UI_PASSWORD`    | `ChangeMe`       | Basic-auth password for the UI and API — **change it** |
+| `UI_LOGIN`       | `on`             | `off`: no login at all, `UI_PASSWORD` is ignored — only for a network you trust |
 | `QUEUE_MAX_BYTES`| `128MiB`         | Memory for accepted messages not yet written; beyond it new messages are dropped and counted (`KiB`/`MiB`/`GiB`, `KB`/`MB`/`GB` or bytes) |
 | `MIN_FREE_DISK`  | `512MiB`         | Free space to keep on the data disk: storing pauses below it (at least `64MiB`) |
 | `BACKUP_DIR`     | `DATA_DIR/backups` | Where online backups go                     |
@@ -237,6 +239,23 @@ echo 'UI_PASSWORD=some-long-secret' >> .env
 docker compose up -d
 ```
 
+### Changing or forgetting the password
+
+The password is not stored anywhere: it is always the current value of
+`UI_PASSWORD`. To set a new one, change the variable and recreate the
+container:
+
+- **Unraid**: Docker → loghall → *Edit*, change **Web UI password**, *Apply*.
+  If you removed that field, choose *Add another Path, Port, Variable,
+  Label or Device* → *Variable* with the key `UI_PASSWORD`.
+- **Compose**: change `UI_PASSWORD` in `.env`, then `docker compose up -d`.
+- **docker run**: remove the container and run it again with the new `-e`.
+
+Restarting is not enough, because a container keeps the variables it was
+created with. Removing `UI_PASSWORD` does not turn the login off: the password
+is then `ChangeMe`. To use no password at all, set `UI_LOGIN=off` in the same
+way.
+
 ## Pointing devices at loghall
 
 - **rsyslog** (`/etc/rsyslog.d/90-forward.conf`):
@@ -249,9 +268,10 @@ docker compose up -d
 ## API
 
 All endpoints return JSON unless noted and, except `/api/health`, need
-Basic auth (`UI_USER` / `UI_PASSWORD`). Each route accepts only the method
-shown (others get 405); invalid input gets 400 with `{"error": "..."}`.
-State-changing requests from another site are refused with 403.
+Basic auth (`UI_USER` / `UI_PASSWORD`) unless `UI_LOGIN=off`. Each route
+accepts only the method shown (others get 405); invalid input gets 400 with
+`{"error": "..."}`. State-changing requests from another site are refused
+with 403.
 
 | Endpoint | Description |
 | -------- | ----------- |
@@ -375,7 +395,8 @@ State-changing requests from another site are refused with 403.
   UI and API require a login by default; replace the default `ChangeMe`
   password with your own `UI_PASSWORD`, and put a TLS reverse proxy (Caddy,
   Traefik, nginx) in front of port 8080 for HTTPS — Basic auth sends the
-  password with every request.
+  password with every request. With `UI_LOGIN=off` anyone who can reach the
+  port can read and delete all logs and change the settings.
 - **Time zones**: RFC 3164 timestamps carry no zone or year. They are read
   in the time zone chosen in Settings (default: the server's `TZ`, UTC in
   the container), and the year is the

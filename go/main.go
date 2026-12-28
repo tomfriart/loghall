@@ -174,6 +174,7 @@ func main() {
 		fmt.Print("  (basic auth enabled)")
 	} else {
 		fmt.Print("  (WARNING: login disabled - UI is open to the network)")
+		db.LogEvent("server", "warning", "the web UI has no login (UI_LOGIN=off): anyone on the network can read and delete logs")
 	}
 	fmt.Println()
 	fmt.Printf("  data    %s  retention=%dd\n", cfg.DataDir, db.RetentionDays())

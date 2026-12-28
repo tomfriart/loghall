@@ -406,3 +406,27 @@ func TestWebUIForbidsInlineScripts(t *testing.T) {
 		}
 	}
 }
+
+// UI_LOGIN=off opens the UI without a password, also when UI_PASSWORD is
+// set. Anything that is not clearly "off" keeps the login.
+func TestLoginSwitch(t *testing.T) {
+	for _, c := range []struct {
+		login, password string
+		open            bool
+	}{
+		{"", "", false}, {"", "s3cret", false},
+		{"on", "", false}, {"true", "s3cret", false}, {"offf", "s3cret", false},
+		{"off", "", true}, {"off", "s3cret", true}, {" OFF ", "s3cret", true},
+		{"false", "s3cret", true}, {"no", "s3cret", true}, {"0", "s3cret", true},
+	} {
+		t.Setenv("UI_LOGIN", c.login)
+		t.Setenv("UI_PASSWORD", c.password)
+		cfg := loadConfig()
+		api := &APIServer{uiUser: cfg.UIUser, uiPass: cfg.UIPassword, staticDir: t.TempDir()}
+		w := httptest.NewRecorder()
+		api.ServeHTTP(w, httptest.NewRequest("GET", "/no-such-page", nil))
+		if open := w.Code != 401; open != c.open {
+			t.Errorf("UI_LOGIN=%q UI_PASSWORD=%q: open without login = %v, want %v", c.login, c.password, open, c.open)
+		}
+	}
+}

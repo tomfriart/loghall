@@ -17,7 +17,7 @@ type config struct {
 	DataDir       string
 	RetentionDays int
 	UIUser        string
-	UIPassword    string
+	UIPassword    string // empty: no login (UI_LOGIN=off)
 	MaxQueueBytes int64  // ingest queue budget in bytes
 	BackupDir     string // where backups go (default <DataDir>/backups)
 	MinFreeDisk   int64  // storing pauses below this much free disk space
@@ -36,6 +36,21 @@ func envInt(k string, d int) int {
 			return i
 		}
 	}
+	return d
+}
+
+// envOn reads an on/off switch. Invalid values fall back to d.
+func envOn(k string, d bool) bool {
+	v := os.Getenv(k)
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "":
+		return d
+	case "on", "true", "yes", "1":
+		return true
+	case "off", "false", "no", "0":
+		return false
+	}
+	log.Printf("%s=%q is not on or off, using %s", k, v, map[bool]string{true: "on", false: "off"}[d])
 	return d
 }
 
@@ -72,8 +87,8 @@ func parseBytes(v string) (int64, error) {
 	return n * mult, nil
 }
 
-// defaultUIPassword is used when UI_PASSWORD is unset: the UI is never open
-// without a login. main() warns at startup while it is still the default.
+// defaultUIPassword is used when UI_PASSWORD is unset: only UI_LOGIN=off
+// opens the UI without a login. main() warns at startup in both cases.
 const defaultUIPassword = "ChangeMe"
 
 // defaultQueueBytes bounds the memory held by accepted-but-unwritten
@@ -85,7 +100,7 @@ const defaultQueueBytes = 128 << 20
 const defaultMinFreeDisk = 512 << 20
 
 func loadConfig() config {
-	return config{
+	cfg := config{
 		Bind:          envStr("BIND_ADDRESS", "0.0.0.0"),
 		UDPPort:       envInt("SYSLOG_UDP_PORT", 5514),
 		TCPPort:       envInt("SYSLOG_TCP_PORT", 5514),
@@ -99,4 +114,8 @@ func loadConfig() config {
 		// less than 64 MiB would not cover what is being written at any moment
 		MinFreeDisk: max(envBytes("MIN_FREE_DISK", defaultMinFreeDisk), 64<<20),
 	}
+	if !envOn("UI_LOGIN", true) {
+		cfg.UIPassword = ""
+	}
+	return cfg
 }

@@ -31,6 +31,10 @@ services:
       # ChangeMe: set your own in a .env file next to this file, e.g.
       #   UI_PASSWORD=some-long-secret
       UI_PASSWORD: "${UI_PASSWORD:-ChangeMe}"
+      # UI_LOGIN=off in .env: no login at all, UI_PASSWORD is then ignored.
+      # Apply changes in .env with "docker compose up -d"; a restart keeps
+      # the old values.
+      UI_LOGIN: "${UI_LOGIN:-on}"
       # Memory for accepted messages not yet written; beyond it new messages
       # are dropped and counted (see /api/health). Default 128MiB.
       QUEUE_MAX_BYTES: "128MiB"
