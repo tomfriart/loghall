@@ -131,7 +131,7 @@ Unraid's FUSE layer (`/mnt/user/...`).
 
 Images for `linux/amd64` and `linux/arm64` are published to
 `ghcr.io/tomfriart/loghall` (`latest` follows `main`; version tags such as
-`1.2.3` follow releases). The container starts as root only to give the
+`4.1.0` follow releases). The container starts as root only to give the
 data folder to `PUID:PGID` (default `99:100`), then drops to that user, so
 a new data folder needs no preparation.
 

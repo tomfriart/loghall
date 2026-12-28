@@ -14,21 +14,23 @@ import (
 	_ "time/tzdata" // time zones for the tz setting, also in a scratch image
 )
 
-// VERSION is the release version. BUILD_NUM and BUILD_DATE are stamped at
-// build time via -ldflags (see Dockerfile.go):
+// VERSION is the release version. To release: raise it here, push to main,
+// then push the tag v<VERSION>, which publishes the image under that number.
+// BUILD_NUM and BUILD_DATE are stamped at build time via -ldflags (see
+// Dockerfile.go):
 //
 //	-X main.BUILD_NUM=<epoch-seconds> -X main.BUILD_DATE=<RFC3339 UTC>
 //
 // Untamped dev builds report "dev" with an empty date.
 var (
-	VERSION    = "4.0.0"
+	VERSION    = "4.1.0"
 	BUILD_NUM  = "dev"
 	BUILD_DATE = ""
 	// processStart feeds /api/health uptime for 24/7 monitoring.
 	processStart = time.Now()
 )
 
-// buildInfo renders "v4.0.0 (build 1790…, 2026-09-27T12:00:00Z)" for the
+// buildInfo renders "v4.1.0 (build 1790…, 2026-09-27T12:00:00Z)" for the
 // banner, startup event, and logs. Short form when unstamped.
 func buildInfo() string {
 	s := "v" + VERSION + " (build " + BUILD_NUM

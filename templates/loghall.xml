@@ -16,8 +16,8 @@
   <ReadMe>https://raw.githubusercontent.com/tomfriart/loghall/main/README.md</ReadMe>
   <ExtraSearchTerms>syslog logs log server rsyslog logging remote syslog viewer</ExtraSearchTerms>
   <License>MIT</License>
-  <Changes>Initial release: syslog over UDP and TCP, live tail, search, history, alert rules with ntfy, Gotify and JSON notifications, forwarding, retention rules, online backups.</Changes>
-  <Date>2026-12-09</Date>
+  <Changes>4.1.0: the login can be turned off (Web UI login). Storing pauses before the disk is full instead of crashing, far fewer SSD writes, large exports work, safer backups, start-up as PUID:PGID, and fixes in History and Alerts.</Changes>
+  <Date>2026-12-29</Date>
   <ExtraParams>--stop-timeout=45</ExtraParams>
   <Config Name="Web UI port" Target="8080" Default="8081" Mode="tcp" Description="Port for the web UI and API." Type="Port" Display="always" Required="true" Mask="false">8081</Config>
   <Config Name="Syslog UDP port" Target="5514" Default="514" Mode="udp" Description="Devices send syslog here (UDP). 514 is the standard port." Type="Port" Display="always" Required="true" Mask="false">514</Config>
